@@ -1,5 +1,5 @@
-//! unorm: Unicode normalization, case folding, and text
-//! segmentation for Zig.
+//! unorm: Unicode normalization, case folding, text
+//! segmentation, collation, and IDNA processing for Zig.
 //!
 //! Normalization implements UAX #15 for all four forms (NFC,
 //! NFD, NFKC, NFKD) with a streaming engine whose output is
@@ -7,7 +7,10 @@
 //! full and simple mappings of CaseFolding.txt; case mapping
 //! implements uppercase, lowercase (with Final_Sigma), and
 //! titlecase conversion. Segmentation implements UAX #29 word
-//! and sentence boundaries and UAX #14 line breaking. All data
+//! and sentence boundaries and UAX #14 line breaking.
+//! Collation implements the Unicode Collation Algorithm
+//! (UTS #10) over the DUCET. IDNA processing implements
+//! UTS #46 with the IDNA2008 validity criteria. All data
 //! is generated at build time from the pinned Unicode
 //! Character Database 16.0.0.
 //!
@@ -32,6 +35,7 @@ const segment_shell = @import("segment/shell.zig");
 const word_mod = @import("segment/word.zig");
 const sentence_mod = @import("segment/sentence.zig");
 const line_mod = @import("segment/line.zig");
+const collate_mod = @import("collate/collate.zig");
 
 /// The pinned Unicode version of the generated data tables.
 pub const unicode_version = "16.0.0";
@@ -164,6 +168,46 @@ pub const LineBreakIterator = line_mod.LineBreakIterator;
 /// Katakana), as opposed to whitespace or punctuation.
 pub const isWordSegment = word_mod.isWordSegment;
 
+/// Collation strength (UTS #10).
+pub const CollationStrength = collate_mod.Strength;
+
+/// Collation variable weighting (UTS #10 Section 4).
+pub const CollationAlternate = collate_mod.Alternate;
+
+/// Collation case ordering.
+pub const CollationCaseFirst = collate_mod.CaseFirst;
+
+/// Collation options.
+pub const CollationOptions = collate_mod.Options;
+
+/// Errors reported by collation operations.
+pub const CollationError = collate_mod.Error;
+
+/// Build the UCA sort key of `input` under `options`,
+/// allocating the result. Sort keys built under equal
+/// options compare bytewise in collation order.
+pub const sortKeyAlloc = collate_mod.sortKeyAlloc;
+
+/// Build the UCA sort key of `input` under `options` into
+/// `buf`.
+pub const sortKeyInto = collate_mod.sortKeyInto;
+
+/// Compare two strings under the UCA without materializing
+/// sort keys.
+pub const collateCompare = collate_mod.compare;
+
+/// Build the UCA sort key of a code point sequence,
+/// allocating the result.
+pub const sortKeyCodePointsAlloc = collate_mod.sortKeyCodePointsAlloc;
+
+/// Build the UCA sort key of a code point sequence into
+/// `buf`.
+pub const sortKeyCodePointsInto = collate_mod.sortKeyCodePointsInto;
+
+/// Compare two code point sequences under the UCA without
+/// materializing sort keys.
+pub const collateCompareCodePoints = collate_mod.compareCodePoints;
+
 /// Returns true when `bytes` is well-formed UTF-8.
 pub const isValidUtf8 = utf8_mod.isValid;
 
@@ -180,4 +224,5 @@ test {
     _ = word_mod;
     _ = sentence_mod;
     _ = line_mod;
+    _ = collate_mod;
 }
