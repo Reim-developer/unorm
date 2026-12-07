@@ -23,12 +23,17 @@ FILES = [
     ("CompositionExclusions.txt", "ucd/CompositionExclusions.txt"),
     ("DerivedNormalizationProps.txt", "ucd/DerivedNormalizationProps.txt"),
     ("CaseFolding.txt", "ucd/CaseFolding.txt"),
+    ("SpecialCasing.txt", "ucd/SpecialCasing.txt"),
+    ("DerivedCoreProperties.txt", "ucd/DerivedCoreProperties.txt"),
+    ("LineBreak.txt", "ucd/LineBreak.txt"),
+    ("EastAsianWidth.txt", "ucd/EastAsianWidth.txt"),
     ("auxiliary/WordBreakProperty.txt", "ucd/WordBreakProperty.txt"),
     ("auxiliary/SentenceBreakProperty.txt", "ucd/SentenceBreakProperty.txt"),
     ("emoji/emoji-data.txt", "ucd/emoji-data.txt"),
     ("NormalizationTest.txt", "conformance/NormalizationTest.txt"),
     ("auxiliary/WordBreakTest.txt", "conformance/WordBreakTest.txt"),
     ("auxiliary/SentenceBreakTest.txt", "conformance/SentenceBreakTest.txt"),
+    ("auxiliary/LineBreakTest.txt", "conformance/LineBreakTest.txt"),
 ]
 
 
