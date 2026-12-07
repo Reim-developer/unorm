@@ -19,7 +19,7 @@ jobs:
         with:
           version: 0.17.0
       - name: Format check
-        run: zig fmt --check build.zig src/*.zig tests/*.zig tests/regressions/*.zig examples/*.zig tools/gen_tables.zig
+        run: zig fmt --check build.zig src tests examples tools
       - name: Test (ReleaseFast)
         run: zig build test -Doptimize=ReleaseFast
       - name: Examples
