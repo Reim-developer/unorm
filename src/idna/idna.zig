@@ -614,10 +614,15 @@ fn processDomain(allocator: Allocator, options: Options, input: []const u21) (Er
                 },
             };
             // Step 4.3: empty or all-ASCII decoded label.
+            // The label is replaced by the decoded form and
+            // an error recorded; validation is skipped.
             if (decoded.len == 0 or allAscii(decoded)) {
+                label.cps.clearRetainingCapacity();
+                try label.cps.appendSlice(allocator, decoded);
                 allocator.free(decoded);
                 violations.punycode = true;
                 label.validated = false;
+                label.decoded = true;
                 continue;
             }
             label.cps.clearRetainingCapacity();

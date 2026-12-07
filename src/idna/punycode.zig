@@ -131,14 +131,21 @@ pub fn decodeAlloc(allocator: Allocator, input: []const u8) (Error || Allocator.
     var out: std.ArrayList(u21) = .empty;
     errdefer out.deinit(allocator);
 
-    // The basic segment precedes the last delimiter.
+    // The basic segment precedes the last delimiter, and
+    // the delimiter is consumed only when the basic
+    // segment is non-empty (RFC 3492 Section 6.2: the
+    // delimiter is consumed when b > 0). A leading
+    // delimiter therefore reaches the digit loop and is
+    // rejected.
     var rest: []const u8 = input;
     if (std.mem.lastIndexOfScalar(u8, input, delimiter)) |d| {
-        for (input[0..d]) |c| {
-            // Basic code points were checked ASCII above.
-            try out.append(allocator, c);
+        if (d > 0) {
+            for (input[0..d]) |c| {
+                // Basic code points were checked ASCII above.
+                try out.append(allocator, c);
+            }
+            rest = input[d + 1 ..];
         }
-        rest = input[d + 1 ..];
     }
 
     var n: u64 = initial_n;
@@ -207,6 +214,10 @@ test "punycode rejects hostile input" {
     try t.expectError(error.InvalidCharacter, decodeAlloc(t.allocator, "abc!"));
     // Truncated extended segment.
     try t.expectError(error.InvalidCharacter, decodeAlloc(t.allocator, "bcher-kv"));
+    // Leading delimiter: no basic segment, so the
+    // delimiter is not consumed and is not a digit.
+    try t.expectError(error.InvalidCharacter, decodeAlloc(t.allocator, "-"));
+    try t.expectError(error.InvalidCharacter, decodeAlloc(t.allocator, "-a"));
     // Overflow: long runs of the largest digit.
     try t.expectError(error.Overflow, decodeAlloc(t.allocator, "999999999999999999999999999999"));
     // Decodes beyond U+10FFFF.
