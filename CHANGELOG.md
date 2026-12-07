@@ -37,9 +37,10 @@
   key generation and comparison and IDNA conversion;
   measurements are recorded in docs/performance.md.
 - Examples: `collation_sort` and `idna_convert`.
-- Regressions 006-008: identical-level code point order,
-  shifted quaternary weight of primary-only elements, and
-  A-labels decoding to empty or all-ASCII labels.
+- Regressions 006-009: identical-level code point order,
+  shifted quaternary weight of primary-only elements,
+  A-labels decoding to empty or all-ASCII labels, and
+  Punycode leading-delimiter decoding.
 
 ## 0.2.0 — 2026-12-07
 
