@@ -1,0 +1,11 @@
+# Line endings are LF in the repository. Without this rule a
+# Windows checkout converts text files to CRLF and `zig fmt
+# --check` reports every Zig file as unformatted.
+*.zig text eol=lf
+*.md text eol=lf
+*.py text eol=lf
+*.txt text eol=lf
+*.yml text eol=lf
+*.zon text eol=lf
+LICENSE text eol=lf
+NOTICE text eol=lf
