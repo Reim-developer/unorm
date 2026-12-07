@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.4.0 — 2026-12-07
+
+- Unicode 18.0.0: all data tables regenerated from the
+  Unicode 18.0.0 UCD, UCA, and IDNA data files (13,007
+  characters added over Unicode 16.0.0, including the
+  Seal, Jurchen, and Proto-Cuneiform scripts). The new
+  scripts normalize, segment, collate, and process in
+  IDNA; Jurchen and Seal labels are valid IDNA labels.
+  Conformance at Unicode 18.0.0: NormalizationTest.txt
+  (20,171 cases, 605,130 assertions), WordBreakTest.txt
+  (1,944), SentenceBreakTest.txt (512), LineBreakTest.txt
+  (19,346), CollationTest_NON_IGNORABLE.txt (212,066),
+  CollationTest_SHIFTED.txt (212,066), and IdnaTestV2.txt
+  (6,396, in three modes) pass in full.
+- Line breaking (UAX #14 revision 57): the unambiguous
+  hyphen class HH is implemented. U+00AD SOFT HYPHEN is
+  HH; U+2012 FIGURE DASH and U+2013 EN DASH are BA.
+  LB12a no longer permits a break before GL after BA;
+  LB20a, LB21, and LB21a name HH. Behavior changes: a
+  word-initial soft hyphen no longer breaks before a
+  letter, and an en dash no longer breaks before a glue
+  character such as U+00A0.
+- Collation (UTS #10 revision 55): U+FFFE carries the
+  reserved lowest primary weight 0200 and is not
+  variable. Under the shifted alternate it keeps its
+  primary weight and takes quaternary weight 0001; its
+  identical weight is minimal, below every code point;
+  backwards secondary comparison reverses within
+  segments separated by U+FFFE. Variable weighting is
+  read from the per-element DUCET marker instead of a
+  primary-weight range. Implicit weights follow section
+  10.1.3 for every code point without an explicit entry,
+  and the implicit-weight classes (Tangut, Tangut
+  Components, Nushu, Khitan Small Script, Jurchen, Seal,
+  core Han, other Han) are derived from the
+  @implicitweights data rather than named in code.
+  DUCET primary weights were renumbered in Unicode
+  18.0.0; sort keys are not comparable across the
+  0.3.0/0.4.0 boundary.
+- Size and speed: an all-features ReleaseFast binary
+  grows from 1,903,284 to 2,115,204 bytes of text+data
+  (+211,920 bytes, +11.1%) on the measurement machine,
+  from the larger Unicode 18 tables (46,651 collation
+  elements carrying per-element flags, plus the
+  property tables for 13,007 new characters; see
+  docs/performance.md). Throughput is within
+  measurement noise of 0.3.0 on nearly every benchmark
+  row; collation key generation at identical strength
+  on the european corpus measures 10.3 MB/s against
+  11.7 MB/s for 0.3.0.
+- Regressions 010-013: soft-hyphen HH line breaking,
+  U+FFFE reserved-weight handling, implicit-weight
+  ordering, and siniform implicit classes for the new
+  scripts.
+
 ## 0.3.0 — 2026-12-07
 
 - Collation (UTS #10): `sortKeyAlloc`, `sortKeyInto`,
