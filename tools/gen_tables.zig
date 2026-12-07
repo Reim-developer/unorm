@@ -3,13 +3,18 @@
 //! Usage: gen_tables <ucd-dir> <output.zig> [--nfkc|--no-nfkc]
 //!        [--segmentation|--no-segmentation]
 //!        [--case-folding|--no-case-folding]
+//!        [--case-mapping|--no-case-mapping]
+//!        [--collation|--no-collation] [--idna|--no-idna]
 //!
 //! Input files (Unicode 16.0.0):
 //!   UnicodeData.txt, CompositionExclusions.txt,
 //!   DerivedNormalizationProps.txt, CaseFolding.txt,
 //!   SpecialCasing.txt, DerivedCoreProperties.txt,
 //!   WordBreakProperty.txt, SentenceBreakProperty.txt,
-//!   LineBreak.txt, EastAsianWidth.txt, emoji-data.txt
+//!   LineBreak.txt, EastAsianWidth.txt, emoji-data.txt,
+//!   allkeys.txt, IdnaMappingTable.txt,
+//!   DerivedJoiningType.txt, DerivedBidiClass.txt,
+//!   Scripts.txt, PropList.txt
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -86,7 +91,34 @@ const Ucd = struct {
     sb_values: std.ArrayList([]const u8) = .empty,
     lb_values: std.ArrayList([]const u8) = .empty,
     eaw_values: std.ArrayList([]const u8) = .empty,
+    // Collation (UTS #10 DUCET).
+    ce_single: std.AutoHashMap(u21, []const Ce),
+    ce_contractions: std.ArrayList(Contraction) = .empty,
+    implicit_ranges: std.ArrayList(ImplicitRange) = .empty,
+    unified_ideograph: [max_cp]bool = @splat(false),
+    max_variable: u16 = 0,
+    // IDNA (UTS #46).
+    idna_status: [max_cp]u8 = @splat(0),
+    idna_mappings: std.AutoHashMap(u21, []const u21),
+    joining_type: [max_cp]u8 = @splat(0),
+    joining_values: std.ArrayList([]const u8) = .empty,
+    bidi_class: [max_cp]u8 = @splat(0),
+    bidi_values: std.ArrayList([]const u8) = .empty,
+    script_class: [max_cp]u8 = @splat(0),
+    script_values: std.ArrayList([]const u8) = .empty,
 };
+
+/// One collation element as parsed from allkeys.txt.
+const Ce = struct { primary: u16, secondary: u16, tertiary: u16, variable: bool };
+
+/// One DUCET contraction: a code point sequence of length 2
+/// or 3 mapping to a collation element sequence.
+const Contraction = struct { cps: [3]u21, len: u8, ces: []const Ce };
+
+/// One @implicitweights range of allkeys.txt: code points in
+/// the range take first implicit primary weight `aaaa` with
+/// second weight (cp - base) | 0x8000.
+const ImplicitRange = struct { lo: u32, hi: u32, aaaa: u16, base: u32 };
 
 fn readUcdFile(allocator: Allocator, io: std.Io, dir_path: []const u8, name: []const u8) ![]u8 {
     const path = try std.fs.path.join(allocator, &.{ dir_path, name });
@@ -305,6 +337,180 @@ fn findValue(values: []const []const u8, v: []const u8) ?u8 {
     return null;
 }
 
+/// Parse allkeys.txt (the DUCET): single-code-point entries,
+/// contractions, and @implicitweights ranges. Verifies the
+/// UTS #10 well-formedness conditions the runtime relies on:
+/// WF1 (no zero secondary weight with a nonzero tertiary
+/// weight) and WF4 (variable primary weights form the range
+/// 1..maxvariable, so the runtime can test variability by
+/// range instead of storing a per-element flag).
+fn parseAllKeys(allocator: Allocator, ucd: *Ucd, data: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |raw_line| {
+        const line = stripComment(raw_line);
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) continue;
+        if (std.mem.startsWith(u8, trimmed, "@implicitweights")) {
+            const rest = std.mem.trim(u8, trimmed["@implicitweights".len..], " \t");
+            const fields = try splitFields(allocator, rest);
+            defer allocator.free(fields);
+            if (fields.len < 2) return error.BadImplicitWeights;
+            const range = try parseRange(fields[0]);
+            const aaaa = try std.fmt.parseInt(u16, fields[1], 16);
+            // Second-weight bases of UTS #10 Table 16.
+            const base: u32 = switch (aaaa) {
+                0xFB00 => 0x17000, // Tangut
+                0xFB01 => 0x1B170, // Nushu
+                0xFB02 => 0x18B00, // Khitan Small Script
+                else => return error.BadImplicitWeights,
+            };
+            try ucd.implicit_ranges.append(allocator, .{
+                .lo = range.lo,
+                .hi = range.hi,
+                .aaaa = aaaa,
+                .base = base,
+            });
+            continue;
+        }
+        if (trimmed[0] == '@') continue;
+        const fields = try splitFields(allocator, trimmed);
+        defer allocator.free(fields);
+        if (fields.len < 2) continue;
+        const cps = try parseCpList(allocator, fields[0]);
+        defer allocator.free(cps);
+        var ces: std.ArrayList(Ce) = .empty;
+        errdefer ces.deinit(allocator);
+        var rest = fields[1];
+        while (std.mem.indexOfScalar(u8, rest, '[')) |open| {
+            const close = std.mem.indexOfScalar(u8, rest[open..], ']') orelse return error.BadCe;
+            const tok = rest[open + 1 .. open + close];
+            // tok: [.PPPP.SSSS.TTTT] or [*PPPP.SSSS.TTTT]
+            if (tok.len != 15) return error.BadCe;
+            const variable = tok[0] == '*';
+            if (!variable and tok[0] != '.') return error.BadCe;
+            const ce = Ce{
+                .primary = try std.fmt.parseInt(u16, tok[1..5], 16),
+                .secondary = try std.fmt.parseInt(u16, tok[6..10], 16),
+                .tertiary = try std.fmt.parseInt(u16, tok[11..15], 16),
+                .variable = variable,
+            };
+            if (ce.secondary == 0 and ce.tertiary != 0) return error.Wf1Violation;
+            if (variable and ce.primary > ucd.max_variable) ucd.max_variable = ce.primary;
+            try ces.append(allocator, ce);
+            rest = rest[open + close + 1 ..];
+        }
+        if (ces.items.len == 0) return error.BadCe;
+        const owned = try ces.toOwnedSlice(allocator);
+        if (cps.len == 1) {
+            try ucd.ce_single.put(cps[0], owned);
+        } else {
+            if (cps.len > 3) return error.ContractionTooLong;
+            var key: [3]u21 = .{ 0, 0, 0 };
+            @memcpy(key[0..cps.len], cps);
+            try ucd.ce_contractions.append(allocator, .{
+                .cps = key,
+                .len = @intCast(cps.len),
+                .ces = owned,
+            });
+        }
+    }
+    // WF4: variability is exactly the primary range
+    // 1..maxvariable.
+    var it = ucd.ce_single.valueIterator();
+    while (it.next()) |seq| {
+        for (seq.*) |ce| {
+            const in_range = ce.primary >= 1 and ce.primary <= ucd.max_variable;
+            if (in_range != ce.variable) return error.Wf4Violation;
+        }
+    }
+    for (ucd.ce_contractions.items) |contraction| {
+        for (contraction.ces) |ce| {
+            const in_range = ce.primary >= 1 and ce.primary <= ucd.max_variable;
+            if (in_range != ce.variable) return error.Wf4Violation;
+        }
+    }
+}
+
+/// Parse the Unified_Ideograph property from PropList.txt
+/// (used for the UTS #10 implicit-weight Han split).
+fn parsePropList(allocator: Allocator, ucd: *Ucd, data: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |raw_line| {
+        const line = stripComment(raw_line);
+        if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
+        const fields = try splitFields(allocator, line);
+        defer allocator.free(fields);
+        if (fields.len < 2) continue;
+        if (!std.mem.eql(u8, fields[1], "Unified_Ideograph")) continue;
+        const range = try parseRange(fields[0]);
+        var i = range.lo;
+        while (i <= range.hi) : (i += 1) ucd.unified_ideograph[i] = true;
+    }
+}
+
+/// IdnaStatus indices of the generated table; index 0
+/// (disallowed) is the default for code points the mapping
+/// table does not list.
+const idna_status_values = [_][]const u8{ "disallowed", "valid", "ignored", "mapped", "deviation" };
+
+/// Parse IdnaMappingTable.txt (UTS #46 Section 5): per-code
+/// point status and the mapping for mapped and deviation
+/// code points.
+fn parseIdnaMappingTable(allocator: Allocator, ucd: *Ucd, data: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |raw_line| {
+        const line = stripComment(raw_line);
+        if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
+        const fields = try splitFields(allocator, line);
+        defer allocator.free(fields);
+        if (fields.len < 2) continue;
+        const range = try parseRange(fields[0]);
+        const status = findValue(&idna_status_values, fields[1]) orelse return error.BadIdnaStatus;
+        var i = range.lo;
+        while (i <= range.hi) : (i += 1) ucd.idna_status[i] = status;
+        if (status == 3 or status == 4) { // mapped or deviation
+            const mapping = if (fields.len >= 3)
+                try parseCpList(allocator, fields[2])
+            else
+                try allocator.alloc(u21, 0);
+            var j = range.lo;
+            while (j <= range.hi) : (j += 1) try ucd.idna_mappings.put(@intCast(j), mapping);
+        }
+    }
+}
+
+/// Parse DerivedBidiClass.txt. Unlike the break property
+/// files, its @missing lines carry explicit ranges, and the
+/// @missing values use long property value names while data
+/// lines use short aliases; both are collected for the
+/// fixed-enum remap in emitFixedClassTable.
+fn parseDerivedBidiClass(allocator: Allocator, ucd: *Ucd, data: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |raw_line| {
+        if (std.mem.indexOf(u8, raw_line, "@missing:")) |mi| {
+            const rest = raw_line[mi + "@missing:".len ..];
+            const fields = try splitFields(allocator, stripComment(rest));
+            defer allocator.free(fields);
+            if (fields.len >= 2) {
+                const range = try parseRange(fields[0]);
+                const idx = try valueIndex(allocator, &ucd.bidi_values, fields[1]);
+                var i = range.lo;
+                while (i <= range.hi) : (i += 1) ucd.bidi_class[i] = idx;
+            }
+            continue;
+        }
+        const line = stripComment(raw_line);
+        if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
+        const fields = try splitFields(allocator, line);
+        defer allocator.free(fields);
+        if (fields.len < 2) continue;
+        const range = try parseRange(fields[0]);
+        const idx = try valueIndex(allocator, &ucd.bidi_values, fields[1]);
+        var i = range.lo;
+        while (i <= range.hi) : (i += 1) ucd.bidi_class[i] = idx;
+    }
+}
+
 /// Apply the UAX #14 LB1 default class resolutions to the
 /// parsed Line_Break table: AI, SG, and XX resolve to AL; CJ
 /// resolves to NS; SA resolves to CM for General_Category Mn
@@ -493,6 +699,209 @@ fn emitBoolStageArrays(
     try emitStageArrays(writer, allocator, name, @ptrCast(bytes.ptr));
 }
 
+/// Emit the two stage arrays of a two-stage table with
+/// 16-bit values (the collation code point to entry index
+/// table). The lookup is TwoStageU16 in
+/// src/tables/unicode_data.zig.
+fn emitStageArraysU16(
+    writer: *std.Io.Writer,
+    allocator: Allocator,
+    name: []const u8,
+    table: *const [max_cp]u16,
+) !void {
+    const block_size = 256;
+    const block_count = max_cp / block_size;
+    var blocks: std.ArrayList([block_size]u16) = .empty;
+    defer blocks.deinit(allocator);
+    var stage1: [block_count]u16 = undefined;
+    for (0..block_count) |b| {
+        var block: [block_size]u16 = undefined;
+        @memcpy(&block, table[b * block_size ..][0..block_size]);
+        var found: ?usize = null;
+        for (blocks.items, 0..) |existing, i| {
+            if (std.mem.eql(u16, &existing, &block)) {
+                found = i;
+                break;
+            }
+        }
+        if (found) |i| {
+            stage1[b] = @intCast(i);
+        } else {
+            stage1[b] = @intCast(blocks.items.len);
+            try blocks.append(allocator, block);
+        }
+    }
+    try writer.print("pub const {s}_stage1 = [_]u16{{", .{name});
+    for (stage1, 0..) |v, i| {
+        if (i % 16 == 0) try writer.writeAll("\n    ");
+        try writer.print("{d}, ", .{v});
+    }
+    try writer.writeAll("\n};\n");
+    try writer.print("pub const {s}_stage2 = [_][256]u16{{\n", .{name});
+    for (blocks.items) |block| {
+        try writer.writeAll("    .{");
+        for (block, 0..) |v, i| {
+            if (i % 16 == 0) try writer.writeAll("\n        ");
+            try writer.print("{d}, ", .{v});
+        }
+        try writer.writeAll("\n    },\n");
+    }
+    try writer.writeAll("};\n");
+}
+
+/// One fixed-enum class of emitFixedClassTable: the enum tag
+/// and the source property value names (short or long) that
+/// map to it. Source values matching no class take the
+/// first class (index 0), which callers use as the catch-all.
+const FixedClass = struct { tag: []const u8, names: []const []const u8 };
+
+/// Emit a class enum with fixed tags plus stage arrays for a
+/// table parsed into collected source values: source values
+/// are remapped to the fixed classes by name.
+fn emitFixedClassTable(
+    writer: *std.Io.Writer,
+    allocator: Allocator,
+    enum_name: []const u8,
+    table_name: []const u8,
+    table: *const [max_cp]u8,
+    values: []const []const u8,
+    classes: []const FixedClass,
+) !void {
+    var remap: [256]u8 = @splat(0);
+    for (values, 0..) |v, i| {
+        for (classes, 0..) |class, ci| {
+            for (class.names) |name| {
+                if (std.mem.eql(u8, v, name)) remap[i] = @intCast(ci);
+            }
+        }
+    }
+    const remapped = try allocator.alloc(u8, max_cp);
+    defer allocator.free(remapped);
+    for (0..max_cp) |cp| remapped[cp] = remap[table[cp]];
+    try writer.print("pub const {s} = enum(u8) {{\n", .{enum_name});
+    for (classes, 0..) |class, ci| {
+        try writer.print("    {s} = {d},\n", .{ class.tag, ci });
+    }
+    try writer.writeAll("};\n");
+    try emitStageArrays(writer, allocator, table_name, @ptrCast(remapped.ptr));
+}
+
+/// Implicit-weight classes of UTS #10 Table 16, in enum
+/// order. The runtime derives the implicit weight pair from
+/// the class and the code point.
+const implicit_class_tags = [_][]const u8{
+    "other", "tangut", "nushu", "khitan", "han_core", "han_other",
+};
+
+fn implicitClassOf(ucd: *const Ucd, cp: u32) u8 {
+    if (ucd.ce_single.contains(@intCast(cp))) return 0;
+    if (ucd.gc[cp] != 0) {
+        for (ucd.implicit_ranges.items) |range| {
+            if (cp >= range.lo and cp <= range.hi) {
+                return switch (range.aaaa) {
+                    0xFB00 => 1,
+                    0xFB01 => 2,
+                    0xFB02 => 3,
+                    else => unreachable,
+                };
+            }
+        }
+    }
+    if (ucd.unified_ideograph[cp]) {
+        const core = (cp >= 0x4E00 and cp <= 0x9FFF) or (cp >= 0xF900 and cp <= 0xFAFF);
+        return if (core) 4 else 5;
+    }
+    return 0;
+}
+
+/// Emit the DUCET collation tables: the collation element
+/// blob, per-entry slices, the code point to entry index
+/// table, the contraction table, the has-contraction table,
+/// and the implicit-weight class table.
+fn emitCollationTables(writer: *std.Io.Writer, allocator: Allocator, ucd: *const Ucd) !void {
+    // Entry 0 is the empty entry (no explicit mapping).
+    var entries: std.ArrayList(struct { offset: u32, len: u8 }) = .empty;
+    defer entries.deinit(allocator);
+    try entries.append(allocator, .{ .offset = 0, .len = 0 });
+    var blob: std.ArrayList(Ce) = .empty;
+    defer blob.deinit(allocator);
+    var cp_entry: [max_cp]u16 = @splat(0);
+    var has_contraction: [max_cp]bool = @splat(false);
+    // Single-code-point entries in code point order.
+    var cp: u32 = 0;
+    while (cp < max_cp) : (cp += 1) {
+        const seq = ucd.ce_single.get(@intCast(cp)) orelse continue;
+        cp_entry[cp] = @intCast(entries.items.len);
+        try entries.append(allocator, .{
+            .offset = @intCast(blob.items.len),
+            .len = @intCast(seq.len),
+        });
+        try blob.appendSlice(allocator, seq);
+    }
+    // Contractions, sorted by packed key (cp0, cp1, cp2).
+    const ContractionItem = struct { key: u64, len: u8, entry: u16 };
+    var contraction_items: std.ArrayList(ContractionItem) = .empty;
+    defer contraction_items.deinit(allocator);
+    for (ucd.ce_contractions.items) |contraction| {
+        const entry_index: u16 = @intCast(entries.items.len);
+        try entries.append(allocator, .{
+            .offset = @intCast(blob.items.len),
+            .len = @intCast(contraction.ces.len),
+        });
+        try blob.appendSlice(allocator, contraction.ces);
+        has_contraction[contraction.cps[0]] = true;
+        try contraction_items.append(allocator, .{
+            .key = (@as(u64, contraction.cps[0]) << 42) |
+                (@as(u64, contraction.cps[1]) << 21) |
+                @as(u64, contraction.cps[2]),
+            .len = contraction.len,
+            .entry = entry_index,
+        });
+    }
+    std.sort.block(ContractionItem, contraction_items.items, {}, struct {
+        fn lt(_: void, a: ContractionItem, b: ContractionItem) bool {
+            return a.key < b.key;
+        }
+    }.lt);
+
+    try writer.print("pub const collation_max_variable: u16 = 0x{X};\n", .{ucd.max_variable});
+    try writer.writeAll("pub const CollationElement = struct { primary: u16, secondary: u16, tertiary: u16 };\n");
+    try writer.writeAll("pub const collation_ce_blob = [_]CollationElement{\n");
+    for (blob.items) |ce| {
+        try writer.print(
+            "    .{{ .primary = 0x{X}, .secondary = 0x{X}, .tertiary = 0x{X} }},\n",
+            .{ ce.primary, ce.secondary, ce.tertiary },
+        );
+    }
+    try writer.writeAll("};\n");
+    try writer.writeAll("pub const CollationEntry = struct { offset: u32, len: u8 };\n");
+    try writer.writeAll("pub const collation_ce_entries = [_]CollationEntry{\n");
+    for (entries.items) |e| {
+        try writer.print("    .{{ .offset = {d}, .len = {d} }},\n", .{ e.offset, e.len });
+    }
+    try writer.writeAll("};\n");
+    try emitStageArraysU16(writer, allocator, "collation_cp_entry", &cp_entry);
+    try writer.writeAll("pub const CollationContraction = struct { key: u64, len: u8, entry: u16 };\n");
+    try writer.writeAll("pub const collation_contractions = [_]CollationContraction{\n");
+    for (contraction_items.items) |item| {
+        try writer.print(
+            "    .{{ .key = 0x{X}, .len = {d}, .entry = {d} }},\n",
+            .{ item.key, item.len, item.entry },
+        );
+    }
+    try writer.writeAll("};\n");
+    try emitBoolStageArrays(writer, allocator, "collation_has_contraction", &has_contraction);
+    const implicit = try allocator.alloc(u8, max_cp);
+    defer allocator.free(implicit);
+    for (0..max_cp) |i| implicit[i] = implicitClassOf(ucd, @intCast(i));
+    try writer.writeAll("pub const ImplicitClass = enum(u8) {\n");
+    for (implicit_class_tags, 0..) |tag, i| {
+        try writer.print("    {s} = {d},\n", .{ tag, i });
+    }
+    try writer.writeAll("};\n");
+    try emitStageArrays(writer, allocator, "collation_implicit", @ptrCast(implicit.ptr));
+}
+
 /// Build a full case mapping table: SpecialCasing
 /// unconditional mappings take precedence, then the simple
 /// mapping, then the fallback simple mapping (titlecase
@@ -657,11 +1066,15 @@ pub fn main(init: std.process.Init) !void {
     var enable_segmentation = true;
     var enable_case_folding = true;
     var enable_case_mapping = true;
+    var enable_collation = true;
+    var enable_idna = true;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--no-nfkc")) enable_nfkc = false;
         if (std.mem.eql(u8, arg, "--no-segmentation")) enable_segmentation = false;
         if (std.mem.eql(u8, arg, "--no-case-folding")) enable_case_folding = false;
         if (std.mem.eql(u8, arg, "--no-case-mapping")) enable_case_mapping = false;
+        if (std.mem.eql(u8, arg, "--no-collation")) enable_collation = false;
+        if (std.mem.eql(u8, arg, "--no-idna")) enable_idna = false;
     }
 
     // The Ucd state holds several per-code-point tables and
@@ -679,6 +1092,8 @@ pub fn main(init: std.process.Init) !void {
         .special_upper = std.AutoHashMap(u21, []const u21).init(allocator),
         .special_lower = std.AutoHashMap(u21, []const u21).init(allocator),
         .special_title = std.AutoHashMap(u21, []const u21).init(allocator),
+        .ce_single = std.AutoHashMap(u21, []const Ce).init(allocator),
+        .idna_mappings = std.AutoHashMap(u21, []const u21).init(allocator),
     };
     // General_Category index 0 is Cn (unassigned).
     try ucd.gc_values.append(allocator, "Cn");
@@ -700,6 +1115,16 @@ pub fn main(init: std.process.Init) !void {
         try parseBreakProperty(allocator, try readUcdFile(allocator, io, ucd_dir, "EastAsianWidth.txt"), &ucd.eaw, &ucd.eaw_values);
         try parseEmojiData(allocator, ucd, try readUcdFile(allocator, io, ucd_dir, "emoji-data.txt"));
     }
+    if (enable_collation) {
+        try parseAllKeys(allocator, ucd, try readUcdFile(allocator, io, ucd_dir, "allkeys.txt"));
+        try parsePropList(allocator, ucd, try readUcdFile(allocator, io, ucd_dir, "PropList.txt"));
+    }
+    if (enable_idna) {
+        try parseIdnaMappingTable(allocator, ucd, try readUcdFile(allocator, io, ucd_dir, "IdnaMappingTable.txt"));
+        try parseBreakProperty(allocator, try readUcdFile(allocator, io, ucd_dir, "DerivedJoiningType.txt"), &ucd.joining_type, &ucd.joining_values);
+        try parseDerivedBidiClass(allocator, ucd, try readUcdFile(allocator, io, ucd_dir, "DerivedBidiClass.txt"));
+        try parseBreakProperty(allocator, try readUcdFile(allocator, io, ucd_dir, "Scripts.txt"), &ucd.script_class, &ucd.script_values);
+    }
 
     var out_alloc: std.Io.Writer.Allocating = .init(allocator);
     defer out_alloc.deinit();
@@ -711,7 +1136,9 @@ pub fn main(init: std.process.Init) !void {
         \\//! Source files: UnicodeData.txt, DerivedNormalizationProps.txt,
         \\//! CaseFolding.txt, SpecialCasing.txt, DerivedCoreProperties.txt,
         \\//! WordBreakProperty.txt, SentenceBreakProperty.txt,
-        \\//! LineBreak.txt, EastAsianWidth.txt, emoji-data.txt.
+        \\//! LineBreak.txt, EastAsianWidth.txt, emoji-data.txt,
+        \\//! allkeys.txt, PropList.txt, IdnaMappingTable.txt,
+        \\//! DerivedJoiningType.txt, DerivedBidiClass.txt, Scripts.txt.
         \\
         \\pub const unicode_version = "16.0.0";
         \\
@@ -845,6 +1272,57 @@ pub fn main(init: std.process.Init) !void {
         try emitBoolStageArrays(w, allocator, "initial_quote", initial_quote);
         try emitBoolStageArrays(w, allocator, "final_quote", final_quote);
         try emitBoolStageArrays(w, allocator, "lb30b_base", lb30b_base);
+    }
+
+    if (enable_collation) {
+        try emitCollationTables(w, allocator, ucd);
+    }
+
+    if (enable_idna) {
+        try emitClassEnum(w, allocator, "IdnaStatus", &idna_status_values);
+        try emitStageArrays(w, allocator, "idna_status", &ucd.idna_status);
+        try emitSeqTableFromMap(w, allocator, "idna_mapping", &ucd.idna_mappings);
+        try emitFixedClassTable(w, allocator, "JoiningType", "joining_type", &ucd.joining_type, ucd.joining_values.items, &.{
+            .{ .tag = "u", .names = &.{ "U", "Non_Joining" } },
+            .{ .tag = "r", .names = &.{"R"} },
+            .{ .tag = "l", .names = &.{"L"} },
+            .{ .tag = "d", .names = &.{"D"} },
+            .{ .tag = "c", .names = &.{"C"} },
+            .{ .tag = "t", .names = &.{"T"} },
+        });
+        try emitFixedClassTable(w, allocator, "BidiClass", "bidi_class", &ucd.bidi_class, ucd.bidi_values.items, &.{
+            .{ .tag = "other", .names = &.{} },
+            .{ .tag = "l", .names = &.{ "L", "Left_To_Right" } },
+            .{ .tag = "r", .names = &.{ "R", "Right_To_Left" } },
+            .{ .tag = "al", .names = &.{ "AL", "Arabic_Letter" } },
+            .{ .tag = "an", .names = &.{ "AN", "Arabic_Number" } },
+            .{ .tag = "en", .names = &.{ "EN", "European_Number" } },
+            .{ .tag = "es", .names = &.{ "ES", "European_Separator" } },
+            .{ .tag = "cs", .names = &.{ "CS", "Common_Separator" } },
+            .{ .tag = "et", .names = &.{ "ET", "European_Terminator" } },
+            .{ .tag = "on", .names = &.{ "ON", "Other_Neutral" } },
+            .{ .tag = "bn", .names = &.{ "BN", "Boundary_Neutral" } },
+            .{ .tag = "nsm", .names = &.{ "NSM", "Nonspacing_Mark" } },
+        });
+        try emitFixedClassTable(w, allocator, "ScriptClass", "script_class", &ucd.script_class, ucd.script_values.items, &.{
+            .{ .tag = "other", .names = &.{} },
+            .{ .tag = "greek", .names = &.{"Greek"} },
+            .{ .tag = "hebrew", .names = &.{"Hebrew"} },
+            .{ .tag = "hiragana", .names = &.{"Hiragana"} },
+            .{ .tag = "katakana", .names = &.{"Katakana"} },
+            .{ .tag = "han", .names = &.{"Han"} },
+        });
+        // General_Category=Mark (Mn, Mc, Me), for the IDNA
+        // leading-combining-mark criterion.
+        const gc_mn = findValue(ucd.gc_values.items, "Mn") orelse return error.MissingGc;
+        const gc_mc = findValue(ucd.gc_values.items, "Mc") orelse return error.MissingGc;
+        const gc_me = findValue(ucd.gc_values.items, "Me") orelse return error.MissingGc;
+        const is_mark = try allocator.alloc(bool, max_cp);
+        defer allocator.free(is_mark);
+        for (0..max_cp) |cp| {
+            is_mark[cp] = ucd.gc[cp] == gc_mn or ucd.gc[cp] == gc_mc or ucd.gc[cp] == gc_me;
+        }
+        try emitBoolStageArrays(w, allocator, "is_mark", is_mark);
     }
 
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = out_alloc.written() });

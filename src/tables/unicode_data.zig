@@ -1,7 +1,10 @@
 //! Lookups over the generated Unicode data tables: canonical
 //! combining class, decomposition, composition, quick-check
-//! values, segmentation classes, case folding mappings, and
-//! Hangul syllable arithmetic (UAX #15 Section 3).
+//! values, segmentation classes, case folding mappings,
+//! collation elements and implicit weights (UTS #10), IDNA
+//! mapping statuses and contextual-rule properties
+//! (UTS #46), and Hangul syllable arithmetic (UAX #15
+//! Section 3).
 //!
 //! All property tables share one shape: a two-stage table with
 //! 256-entry blocks, generated as stage arrays by
@@ -42,6 +45,16 @@ pub fn BoolTable(comptime stage1: []const u16, comptime stage2: []const [256]u8)
     return struct {
         pub inline fn get(cp: u21) bool {
             return stage2[stage1[cp >> 8]][cp & 0xFF] != 0;
+        }
+    };
+}
+
+/// Two-stage table lookup with 16-bit values (the collation
+/// code point to entry index table).
+pub fn TwoStageU16(comptime stage1: []const u16, comptime stage2: []const [256]u16) type {
+    return struct {
+        pub inline fn get(cp: u21) u16 {
+            return stage2[stage1[cp >> 8]][cp & 0xFF];
         }
     };
 }
@@ -408,6 +421,185 @@ pub inline fn isCaseIgnorable(cp: u21) bool {
     return case_ignorable_table.get(cp);
 }
 
+// ---------------------------------------------------------------------
+// Collation data (UTS #10)
+// ---------------------------------------------------------------------
+
+/// One collation element: primary, secondary, and tertiary
+/// weights (UTS #10 Section 3.1).
+pub const CollationElement = tables.CollationElement;
+
+/// Implicit-weight classes of UTS #10 Table 16.
+pub const ImplicitClass = tables.ImplicitClass;
+
+/// The largest primary weight of a variable collation
+/// element (UTS #10 Section 4.2): an element is variable
+/// exactly when its primary weight is in 1..max_variable.
+pub const collation_max_variable: u16 = if (build_options.enable_collation)
+    tables.collation_max_variable
+else
+    0;
+
+const empty_stage2_u16: [1][256]u16 = @splat(@splat(0));
+
+const collation_cp_entry_table = TwoStageU16(
+    if (build_options.enable_collation) &tables.collation_cp_entry_stage1 else &empty_stage1,
+    if (build_options.enable_collation) &tables.collation_cp_entry_stage2 else &empty_stage2_u16,
+);
+const collation_has_contraction_table = BoolTable(
+    if (build_options.enable_collation) &tables.collation_has_contraction_stage1 else &empty_stage1,
+    if (build_options.enable_collation) &tables.collation_has_contraction_stage2 else &empty_stage2,
+);
+const collation_implicit_table = ClassTable(
+    ImplicitClass,
+    if (build_options.enable_collation) &tables.collation_implicit_stage1 else &empty_stage1,
+    if (build_options.enable_collation) &tables.collation_implicit_stage2 else &empty_stage2,
+);
+
+fn collationEntryCes(entry: u16) []const CollationElement {
+    const e = tables.collation_ce_entries[entry];
+    return tables.collation_ce_blob[e.offset..][0..e.len];
+}
+
+/// The explicit DUCET collation element sequence of `cp`, or
+/// null when `cp` has no explicit entry (its elements are
+/// derived by the implicit-weight rules).
+pub fn collationCes(cp: u21) ?[]const CollationElement {
+    if (comptime !build_options.enable_collation) unreachable;
+    const entry = collation_cp_entry_table.get(cp);
+    if (entry == 0) return null;
+    return collationEntryCes(entry);
+}
+
+/// True when a DUCET contraction starts with `cp`.
+pub inline fn collationHasContraction(cp: u21) bool {
+    return collation_has_contraction_table.get(cp);
+}
+
+fn contractionKey(cps: []const u21) u64 {
+    var key: u64 = @as(u64, cps[0]) << 42;
+    if (cps.len > 1) key |= @as(u64, cps[1]) << 21;
+    if (cps.len > 2) key |= @as(u64, cps[2]);
+    return key;
+}
+
+/// The DUCET collation element sequence of the contraction
+/// `cps` (2 or 3 code points), or null when no such
+/// contraction exists.
+pub fn collationContractionCes(cps: []const u21) ?[]const CollationElement {
+    if (comptime !build_options.enable_collation) unreachable;
+    const key = contractionKey(cps);
+    const found = pairLookup(tables.CollationContraction, &tables.collation_contractions, key, struct {
+        fn keyOf(e: tables.CollationContraction) u64 {
+            return e.key;
+        }
+    }.keyOf) orelse return null;
+    if (found.len != cps.len) return null;
+    return collationEntryCes(found.entry);
+}
+
+/// The implicit-weight class of `cp` (UTS #10 Table 16).
+pub inline fn implicitClass(cp: u21) ImplicitClass {
+    return collation_implicit_table.get(cp);
+}
+
+/// Write the two implicit collation elements of `cp` into
+/// `buf` and return them (UTS #10 Section 10.1.3): a pair
+/// [.AAAA.0020.0002][.BBBB.0000.0000] derived from the code
+/// point and its implicit-weight class.
+pub fn implicitCes(cp: u21, buf: *[2]CollationElement) []const CollationElement {
+    const c: u32 = cp;
+    const aaaa: u16, const bbbb: u16 = switch (implicitClass(cp)) {
+        .tangut => .{ 0xFB00, @intCast((c - 0x17000) | 0x8000) },
+        .nushu => .{ 0xFB01, @intCast((c - 0x1B170) | 0x8000) },
+        .khitan => .{ 0xFB02, @intCast((c - 0x18B00) | 0x8000) },
+        .han_core => .{ @intCast(0xFB40 + (c >> 15)), @intCast((c & 0x7FFF) | 0x8000) },
+        .han_other => .{ @intCast(0xFB80 + (c >> 15)), @intCast((c & 0x7FFF) | 0x8000) },
+        .other => .{ @intCast(0xFBC0 + (c >> 15)), @intCast((c & 0x7FFF) | 0x8000) },
+    };
+    buf[0] = .{ .primary = aaaa, .secondary = 0x0020, .tertiary = 0x0002 };
+    buf[1] = .{ .primary = bbbb, .secondary = 0, .tertiary = 0 };
+    return buf[0..2];
+}
+
+// ---------------------------------------------------------------------
+// IDNA data (UTS #46)
+// ---------------------------------------------------------------------
+
+/// IDNA mapping statuses (UTS #46 Section 5).
+pub const IdnaStatus = tables.IdnaStatus;
+
+/// Joining_Type property values (UAX #44).
+pub const JoiningType = tables.JoiningType;
+
+/// Bidi_Class property values used by the RFC 5893 bidi
+/// rule; values outside the rule's sets are `other`.
+pub const BidiClass = tables.BidiClass;
+
+/// Script property values distinguished by the RFC 5892
+/// Appendix A contextual rules; all other scripts are
+/// `other`.
+pub const ScriptClass = tables.ScriptClass;
+
+const idna_status_table = ClassTable(
+    IdnaStatus,
+    if (build_options.enable_idna) &tables.idna_status_stage1 else &empty_stage1,
+    if (build_options.enable_idna) &tables.idna_status_stage2 else &empty_stage2,
+);
+const joining_type_table = ClassTable(
+    JoiningType,
+    if (build_options.enable_idna) &tables.joining_type_stage1 else &empty_stage1,
+    if (build_options.enable_idna) &tables.joining_type_stage2 else &empty_stage2,
+);
+const bidi_class_table = ClassTable(
+    BidiClass,
+    if (build_options.enable_idna) &tables.bidi_class_stage1 else &empty_stage1,
+    if (build_options.enable_idna) &tables.bidi_class_stage2 else &empty_stage2,
+);
+const script_class_table = ClassTable(
+    ScriptClass,
+    if (build_options.enable_idna) &tables.script_class_stage1 else &empty_stage1,
+    if (build_options.enable_idna) &tables.script_class_stage2 else &empty_stage2,
+);
+const is_mark_table = BoolTable(
+    if (build_options.enable_idna) &tables.is_mark_stage1 else &empty_stage1,
+    if (build_options.enable_idna) &tables.is_mark_stage2 else &empty_stage2,
+);
+
+/// The UTS #46 mapping status of `cp`.
+pub inline fn idnaStatus(cp: u21) IdnaStatus {
+    return idna_status_table.get(cp);
+}
+
+/// The UTS #46 mapping of `cp` (for mapped and deviation
+/// code points), or null when `cp` has no mapping entry.
+pub fn idnaMapping(cp: u21) ?[]const u21 {
+    if (comptime !build_options.enable_idna) unreachable;
+    return seqLookup(&tables.idna_mapping, &tables.idna_mapping_blob, cp);
+}
+
+/// The Joining_Type of `cp`.
+pub inline fn joiningType(cp: u21) JoiningType {
+    return joining_type_table.get(cp);
+}
+
+/// The Bidi_Class of `cp`, reduced to the values the
+/// RFC 5893 rule distinguishes.
+pub inline fn bidiClass(cp: u21) BidiClass {
+    return bidi_class_table.get(cp);
+}
+
+/// The Script class of `cp` for the RFC 5892 Appendix A
+/// rules.
+pub inline fn scriptClass(cp: u21) ScriptClass {
+    return script_class_table.get(cp);
+}
+
+/// True when `cp` has General_Category=Mark (Mn, Mc, Me).
+pub inline fn isMark(cp: u21) bool {
+    return is_mark_table.get(cp);
+}
+
 test "hangul decompose and compose" {
     const t = std.testing;
     var buf: [max_decomp_len]u21 = undefined;
@@ -456,4 +648,73 @@ test "line break and case mapping tables" {
     try t.expect(!isCased(0x0030));
     try t.expect(isCaseIgnorable(0x0027));
     try t.expect(!isCaseIgnorable(0x0041));
+}
+
+test "collation tables" {
+    const t = std.testing;
+    try t.expectEqual(@as(u16, 0x2129), collation_max_variable);
+    try t.expectEqualSlices(CollationElement, &.{
+        .{ .primary = 0x2380, .secondary = 0x0020, .tertiary = 0x0002 },
+    }, collationCes('a').?);
+    try t.expectEqualSlices(CollationElement, &.{
+        .{ .primary = 0x2380, .secondary = 0x0020, .tertiary = 0x0008 },
+    }, collationCes('A').?);
+    // U+00E6 LATIN SMALL LETTER AE expands to three elements.
+    try t.expectEqual(@as(usize, 3), collationCes(0x00E6).?.len);
+    // U+4E2D has no explicit entry: core Han implicit weights.
+    try t.expectEqual(@as(?[]const CollationElement, null), collationCes(0x4E2D));
+    try t.expectEqual(ImplicitClass.han_core, implicitClass(0x4E2D));
+    var buf: [2]CollationElement = undefined;
+    try t.expectEqualSlices(CollationElement, &.{
+        .{ .primary = 0xFB40, .secondary = 0x0020, .tertiary = 0x0002 },
+        .{ .primary = 0xCE2D, .secondary = 0, .tertiary = 0 },
+    }, implicitCes(0x4E2D, &buf));
+    // U+17000 TANGUT IDEOGRAPH-17000.
+    try t.expectEqual(ImplicitClass.tangut, implicitClass(0x17000));
+    try t.expectEqualSlices(CollationElement, &.{
+        .{ .primary = 0xFB00, .secondary = 0x0020, .tertiary = 0x0002 },
+        .{ .primary = 0x8000, .secondary = 0, .tertiary = 0 },
+    }, implicitCes(0x17000, &buf));
+    // U+10FFFF is unassigned: the residual implicit class.
+    try t.expectEqual(ImplicitClass.other, implicitClass(0x10FFFF));
+    // Contraction: U+006C U+00B7 (l + middle dot).
+    try t.expect(collationHasContraction(0x006C));
+    try t.expect(!collationHasContraction(0x0061));
+    try t.expectEqualSlices(CollationElement, &.{
+        .{ .primary = 0x24BC, .secondary = 0x0020, .tertiary = 0x0002 },
+        .{ .primary = 0, .secondary = 0x011E, .tertiary = 0x0002 },
+    }, collationContractionCes(&.{ 0x006C, 0x00B7 }).?);
+    try t.expectEqual(@as(?[]const CollationElement, null), collationContractionCes(&.{ 0x006C, 0x0061 }));
+}
+
+test "idna tables" {
+    const t = std.testing;
+    try t.expectEqual(IdnaStatus.mapped, idnaStatus('A'));
+    try t.expectEqualSlices(u21, &.{'a'}, idnaMapping('A').?);
+    try t.expectEqual(IdnaStatus.deviation, idnaStatus(0x00DF));
+    try t.expectEqualSlices(u21, &.{ 's', 's' }, idnaMapping(0x00DF).?);
+    try t.expectEqual(IdnaStatus.deviation, idnaStatus(0x200C));
+    try t.expectEqual(@as(usize, 0), idnaMapping(0x200C).?.len);
+    try t.expectEqual(IdnaStatus.ignored, idnaStatus(0x00AD));
+    try t.expectEqual(IdnaStatus.disallowed, idnaStatus(0x2488));
+    try t.expectEqual(IdnaStatus.valid, idnaStatus(0x00B7));
+    try t.expectEqual(JoiningType.c, joiningType(0x200D));
+    try t.expectEqual(JoiningType.u, joiningType(0x200C));
+    try t.expectEqual(JoiningType.d, joiningType(0x0628));
+    try t.expectEqual(JoiningType.t, joiningType(0x064B));
+    try t.expectEqual(BidiClass.l, bidiClass('a'));
+    try t.expectEqual(BidiClass.r, bidiClass(0x05D0));
+    try t.expectEqual(BidiClass.al, bidiClass(0x0627));
+    try t.expectEqual(BidiClass.en, bidiClass('0'));
+    try t.expectEqual(BidiClass.an, bidiClass(0x0660));
+    try t.expectEqual(BidiClass.nsm, bidiClass(0x0301));
+    try t.expectEqual(BidiClass.bn, bidiClass(0x200D));
+    try t.expectEqual(ScriptClass.greek, scriptClass(0x03B1));
+    try t.expectEqual(ScriptClass.hebrew, scriptClass(0x05D0));
+    try t.expectEqual(ScriptClass.hiragana, scriptClass(0x3042));
+    try t.expectEqual(ScriptClass.katakana, scriptClass(0x30A2));
+    try t.expectEqual(ScriptClass.han, scriptClass(0x4E2D));
+    try t.expectEqual(ScriptClass.other, scriptClass('a'));
+    try t.expect(isMark(0x0301));
+    try t.expect(!isMark('a'));
 }
