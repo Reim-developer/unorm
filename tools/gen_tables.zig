@@ -758,10 +758,11 @@ const FixedClass = struct { tag: []const u8, names: []const []const u8 };
 /// Emit a class enum with fixed tags plus stage arrays for a
 /// table parsed into collected source values: source values
 /// are remapped to the fixed classes by name.
-fn emitFixedClassTable(
+/// Emit the stage arrays of a fixed class table (the enum
+/// type is emitted separately by emitFixedClassEnum).
+fn emitFixedClassArrays(
     writer: *std.Io.Writer,
     allocator: Allocator,
-    enum_name: []const u8,
     table_name: []const u8,
     table: *const [max_cp]u8,
     values: []const []const u8,
@@ -778,12 +779,59 @@ fn emitFixedClassTable(
     const remapped = try allocator.alloc(u8, max_cp);
     defer allocator.free(remapped);
     for (0..max_cp) |cp| remapped[cp] = remap[table[cp]];
+    try emitStageArrays(writer, allocator, table_name, @ptrCast(remapped.ptr));
+}
+
+/// Fixed class lists for the IDNA property tables: the
+/// emitted enum tags and the UCD value names mapping to
+/// each tag (index 0 is the catch-all class).
+const joining_classes = [_]FixedClass{
+    .{ .tag = "u", .names = &.{ "U", "Non_Joining" } },
+    .{ .tag = "r", .names = &.{"R"} },
+    .{ .tag = "l", .names = &.{"L"} },
+    .{ .tag = "d", .names = &.{"D"} },
+    .{ .tag = "c", .names = &.{"C"} },
+    .{ .tag = "t", .names = &.{"T"} },
+};
+
+const bidi_classes = [_]FixedClass{
+    .{ .tag = "other", .names = &.{} },
+    .{ .tag = "l", .names = &.{ "L", "Left_To_Right" } },
+    .{ .tag = "r", .names = &.{ "R", "Right_To_Left" } },
+    .{ .tag = "al", .names = &.{ "AL", "Arabic_Letter" } },
+    .{ .tag = "an", .names = &.{ "AN", "Arabic_Number" } },
+    .{ .tag = "en", .names = &.{ "EN", "European_Number" } },
+    .{ .tag = "es", .names = &.{ "ES", "European_Separator" } },
+    .{ .tag = "cs", .names = &.{ "CS", "Common_Separator" } },
+    .{ .tag = "et", .names = &.{ "ET", "European_Terminator" } },
+    .{ .tag = "on", .names = &.{ "ON", "Other_Neutral" } },
+    .{ .tag = "bn", .names = &.{ "BN", "Boundary_Neutral" } },
+    .{ .tag = "nsm", .names = &.{ "NSM", "Nonspacing_Mark" } },
+};
+
+const script_classes = [_]FixedClass{
+    .{ .tag = "other", .names = &.{} },
+    .{ .tag = "greek", .names = &.{"Greek"} },
+    .{ .tag = "hebrew", .names = &.{"Hebrew"} },
+    .{ .tag = "hiragana", .names = &.{"Hiragana"} },
+    .{ .tag = "katakana", .names = &.{"Katakana"} },
+    .{ .tag = "han", .names = &.{"Han"} },
+};
+
+/// Emit only the enum type of a fixed class table. Type
+/// declarations are emitted unconditionally so that disabled
+/// features still resolve their type aliases; only the data
+/// arrays are gated by the feature options.
+fn emitFixedClassEnum(
+    writer: *std.Io.Writer,
+    enum_name: []const u8,
+    classes: []const FixedClass,
+) !void {
     try writer.print("pub const {s} = enum(u8) {{\n", .{enum_name});
     for (classes, 0..) |class, ci| {
         try writer.print("    {s} = {d},\n", .{ class.tag, ci });
     }
     try writer.writeAll("};\n");
-    try emitStageArrays(writer, allocator, table_name, @ptrCast(remapped.ptr));
 }
 
 /// Implicit-weight classes of UTS #10 Table 16, in enum
@@ -812,6 +860,18 @@ fn implicitClassOf(ucd: *const Ucd, cp: u32) u8 {
         return if (core) 4 else 5;
     }
     return 0;
+}
+
+/// Emit the collation type declarations. Emitted
+/// unconditionally so that a disabled collation build
+/// still resolves the type aliases in unicode_data.zig.
+fn emitCollationTypes(writer: *std.Io.Writer) !void {
+    try writer.writeAll("pub const CollationElement = struct { primary: u16, secondary: u16, tertiary: u16 };\n");
+    try writer.writeAll("pub const ImplicitClass = enum(u8) {\n");
+    for (implicit_class_tags, 0..) |tag, i| {
+        try writer.print("    {s} = {d},\n", .{ tag, i });
+    }
+    try writer.writeAll("};\n");
 }
 
 /// Emit the DUCET collation tables: the collation element
@@ -865,7 +925,7 @@ fn emitCollationTables(writer: *std.Io.Writer, allocator: Allocator, ucd: *const
     }.lt);
 
     try writer.print("pub const collation_max_variable: u16 = 0x{X};\n", .{ucd.max_variable});
-    try writer.writeAll("pub const CollationElement = struct { primary: u16, secondary: u16, tertiary: u16 };\n");
+    try emitCollationTypes(writer);
     try writer.writeAll("pub const collation_ce_blob = [_]CollationElement{\n");
     for (blob.items) |ce| {
         try writer.print(
@@ -894,11 +954,6 @@ fn emitCollationTables(writer: *std.Io.Writer, allocator: Allocator, ucd: *const
     const implicit = try allocator.alloc(u8, max_cp);
     defer allocator.free(implicit);
     for (0..max_cp) |i| implicit[i] = implicitClassOf(ucd, @intCast(i));
-    try writer.writeAll("pub const ImplicitClass = enum(u8) {\n");
-    for (implicit_class_tags, 0..) |tag, i| {
-        try writer.print("    {s} = {d},\n", .{ tag, i });
-    }
-    try writer.writeAll("};\n");
     try emitStageArrays(writer, allocator, "collation_implicit", @ptrCast(implicit.ptr));
 }
 
@@ -1276,42 +1331,24 @@ pub fn main(init: std.process.Init) !void {
 
     if (enable_collation) {
         try emitCollationTables(w, allocator, ucd);
+    } else {
+        try emitCollationTypes(w);
     }
 
+    // IDNA type declarations are emitted unconditionally so
+    // that a disabled IDNA build still resolves the type
+    // aliases in unicode_data.zig; only data arrays are gated.
+    try emitClassEnum(w, allocator, "IdnaStatus", &idna_status_values);
+    try emitFixedClassEnum(w, "JoiningType", &joining_classes);
+    try emitFixedClassEnum(w, "BidiClass", &bidi_classes);
+    try emitFixedClassEnum(w, "ScriptClass", &script_classes);
+
     if (enable_idna) {
-        try emitClassEnum(w, allocator, "IdnaStatus", &idna_status_values);
         try emitStageArrays(w, allocator, "idna_status", &ucd.idna_status);
         try emitSeqTableFromMap(w, allocator, "idna_mapping", &ucd.idna_mappings);
-        try emitFixedClassTable(w, allocator, "JoiningType", "joining_type", &ucd.joining_type, ucd.joining_values.items, &.{
-            .{ .tag = "u", .names = &.{ "U", "Non_Joining" } },
-            .{ .tag = "r", .names = &.{"R"} },
-            .{ .tag = "l", .names = &.{"L"} },
-            .{ .tag = "d", .names = &.{"D"} },
-            .{ .tag = "c", .names = &.{"C"} },
-            .{ .tag = "t", .names = &.{"T"} },
-        });
-        try emitFixedClassTable(w, allocator, "BidiClass", "bidi_class", &ucd.bidi_class, ucd.bidi_values.items, &.{
-            .{ .tag = "other", .names = &.{} },
-            .{ .tag = "l", .names = &.{ "L", "Left_To_Right" } },
-            .{ .tag = "r", .names = &.{ "R", "Right_To_Left" } },
-            .{ .tag = "al", .names = &.{ "AL", "Arabic_Letter" } },
-            .{ .tag = "an", .names = &.{ "AN", "Arabic_Number" } },
-            .{ .tag = "en", .names = &.{ "EN", "European_Number" } },
-            .{ .tag = "es", .names = &.{ "ES", "European_Separator" } },
-            .{ .tag = "cs", .names = &.{ "CS", "Common_Separator" } },
-            .{ .tag = "et", .names = &.{ "ET", "European_Terminator" } },
-            .{ .tag = "on", .names = &.{ "ON", "Other_Neutral" } },
-            .{ .tag = "bn", .names = &.{ "BN", "Boundary_Neutral" } },
-            .{ .tag = "nsm", .names = &.{ "NSM", "Nonspacing_Mark" } },
-        });
-        try emitFixedClassTable(w, allocator, "ScriptClass", "script_class", &ucd.script_class, ucd.script_values.items, &.{
-            .{ .tag = "other", .names = &.{} },
-            .{ .tag = "greek", .names = &.{"Greek"} },
-            .{ .tag = "hebrew", .names = &.{"Hebrew"} },
-            .{ .tag = "hiragana", .names = &.{"Hiragana"} },
-            .{ .tag = "katakana", .names = &.{"Katakana"} },
-            .{ .tag = "han", .names = &.{"Han"} },
-        });
+        try emitFixedClassArrays(w, allocator, "joining_type", &ucd.joining_type, ucd.joining_values.items, &joining_classes);
+        try emitFixedClassArrays(w, allocator, "bidi_class", &ucd.bidi_class, ucd.bidi_values.items, &bidi_classes);
+        try emitFixedClassArrays(w, allocator, "script_class", &ucd.script_class, ucd.script_values.items, &script_classes);
         // General_Category=Mark (Mn, Mc, Me), for the IDNA
         // leading-combining-mark criterion.
         const gc_mn = findValue(ucd.gc_values.items, "Mn") orelse return error.MissingGc;
