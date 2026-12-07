@@ -1,6 +1,6 @@
 # unorm API reference
 
-Version 0.2.0. Unicode data: 16.0.0. All functions operate on
+Version 0.3.0. Unicode data: 16.0.0. All functions operate on
 UTF-8 byte slices. Unless stated otherwise, functions do not
 allocate except through an explicit allocator parameter, and do
 not panic on any input.
@@ -433,6 +433,254 @@ while (try lines.next()) |span| {
 }
 ```
 
+## Collation
+
+Collation implements the Unicode Collation Algorithm
+(Unicode Technical Standard #10) over the Default Unicode
+Collation Element Table (DUCET) for Unicode 16.0.0.
+Comparison is invariant under canonical equivalence:
+inputs are converted to NFD before collation elements are
+generated. Contractions are matched with the discontiguous
+extension of UTS #10 S2.1; unassigned and CJK code points
+receive the implicit weights of UTS #10 section 10.1.3,
+including the Tangut, Nushu, and Khitan ranges and the
+core-Han/other-Han split. Collation requires the
+`collation` build option.
+
+### `CollationOptions`
+
+```zig
+pub const CollationStrength = enum { primary, secondary, tertiary, quaternary, identical };
+pub const CollationAlternate = enum { non_ignorable, shifted, blanked, shift_trimmed };
+pub const CollationCaseFirst = enum { off, lower, upper };
+
+pub const CollationOptions = struct {
+    strength: CollationStrength = .tertiary,
+    alternate: CollationAlternate = .shifted,
+    backwards_secondary: bool = false,
+    case_level: bool = false,
+    case_first: CollationCaseFirst = .off,
+    invalid_utf8: InvalidUtf8Policy = .strict,
+};
+```
+
+| Field                | Meaning                                                                 |
+|----------------------|-------------------------------------------------------------------------|
+| `strength`           | deepest participating level; the UCA default is tertiary                |
+| `alternate`          | variable weighting (UTS #10 section 4); the UCA default is shifted      |
+| `backwards_secondary`| compare the secondary level from last weight to first (UTS #10 S3.6-S3.9) |
+| `case_level`         | insert a case level between the secondary and tertiary levels; participates at tertiary strength and above |
+| `case_first`         | case ordering at the tertiary level (or at the case level when enabled); `lower` gives the DUCET default order |
+| `invalid_utf8`       | ill-formed input policy; under `replace`, ill-formed subsequences are weighted as U+FFFD |
+
+Variable elements are those whose primary weight is in
+$1 \dots \mathrm{maxvariable}$ (0x2129 in the DUCET). Under
+`shifted`, a variable element contributes its primary
+weight at the quaternary level and nothing at levels 1-3;
+primary-ignorable elements following a variable element
+contribute nothing. A primary-only element (secondary and
+tertiary weights zero, as in the second element of an
+implicit weight pair) contributes no quaternary weight.
+Under `blanked`, variable elements and following
+primary-ignorable elements contribute nothing at any level.
+`shift_trimmed` is `shifted` with trailing quaternary
+0xFFFF weights removed. The non-ignorable and blanked
+alternates define no quaternary level: quaternary strength
+then orders as tertiary strength.
+
+The identical level appends the NFD code points, compared
+code point by code point. In sort keys each code point is
+encoded in three-byte big-endian form, so byte order
+equals code point order.
+
+Case weights are derived from the DUCET tertiary weights:
+the uppercase tertiary weights (0x0008-0x000C and 0x001D)
+map to case weight 8 and their lowercase counterparts to
+2; other elements have case weight 2. With
+`case_first = .upper` the pairs are swapped. With
+`case_level`, uppercase tertiary weights are replaced by
+their lowercase counterparts at the tertiary level and the
+distinction moves to the case level.
+
+### `sortKeyAlloc` / `sortKeyInto`
+
+```zig
+pub fn sortKeyAlloc(allocator: Allocator, options: CollationOptions, input: []const u8) (CollationError || Allocator.Error)![]u8;
+pub fn sortKeyInto(allocator: Allocator, buf: []u8, options: CollationOptions, input: []const u8) (CollationError || Allocator.Error)![]u8;
+```
+
+Build the sort key of `input` under `options`. Sort keys
+built under equal options compare bytewise in collation
+order. `sortKeyInto` writes into `buf` and returns the
+written slice, or `error.NoSpaceLeft` when `buf` is too
+small; `allocator` provides scratch space.
+
+### `collateCompare`
+
+```zig
+pub fn collateCompare(allocator: Allocator, options: CollationOptions, a: []const u8, b: []const u8) (CollationError || Allocator.Error)!std.math.Order;
+```
+
+Compare `a` and `b` under `options` without materializing
+sort keys: weighted collation elements are generated once
+per input and compared level by level, exiting at the
+first differing weight. The result equals the bytewise
+order of the two sort keys. For repeated comparisons of
+the same strings, precomputed sort keys avoid regenerating
+elements.
+
+### Code point entry points
+
+```zig
+pub fn sortKeyCodePointsAlloc(allocator: Allocator, options: CollationOptions, cps: []const u21) (CollationError || Allocator.Error)![]u8;
+pub fn sortKeyCodePointsInto(allocator: Allocator, buf: []u8, options: CollationOptions, cps: []const u21) (CollationError || Allocator.Error)![]u8;
+pub fn collateCompareCodePoints(allocator: Allocator, options: CollationOptions, a: []const u21, b: []const u21) (CollationError || Allocator.Error)!std.math.Order;
+```
+
+Code point forms of the collation functions. Surrogate
+code points (U+D800-U+DFFF) are weighted as unassigned
+code points (UTS #10 section 10.1.1). Code points above
+U+10FFFF fail with `error.InvalidCodePoint`.
+
+### `CollationError`
+
+```zig
+pub const CollationError = error{ InvalidUtf8, InvalidCodePoint, NoSpaceLeft };
+```
+
+## IDNA
+
+IDNA processing implements Unicode Technical Standard #46
+with the IDNA2008 validity criteria. Processing maps each
+code point through the IdnaMappingTable (including the
+transitional U+1E9E special case), normalizes to NFC,
+splits the domain into labels, decodes A-labels with
+Punycode (RFC 3492), and validates each label against
+UTS #46 section 4.1: the hyphen rules, the leading
+combining mark prohibition, code point status, the
+CONTEXTJ rules of RFC 5892 Appendix A, and the bidi
+criteria of RFC 5893. Decoded labels are validated under
+nontransitional processing. IDNA requires the `idna`
+build option.
+
+### `IdnaOptions`
+
+```zig
+pub const IdnaOptions = struct {
+    transitional: bool = false,
+    use_std3_ascii_rules: bool = false,
+    check_hyphens: bool = true,
+    check_bidi: bool = true,
+    check_joiners: bool = true,
+    check_contexto: bool = false,
+    verify_dns_length: bool = true,
+    ignore_invalid_punycode: bool = false,
+};
+```
+
+| Field                    | Meaning                                                                 |
+|--------------------------|-------------------------------------------------------------------------|
+| `transitional`           | map deviation code points (U+00DF to "ss", U+03C2 to U+03C3, U+200C/U+200D removed) instead of keeping them |
+| `use_std3_ascii_rules`   | ASCII code points in a label must be in `[a-z0-9-]` (section 4.1 step 7.3) |
+| `check_hyphens`          | apply the hyphen rules (steps 2-3); when false, step 4 applies: a label must not begin with "xn--" |
+| `check_bidi`             | apply the RFC 5893 bidi criteria to labels of a Bidi domain name (step 9) |
+| `check_joiners`          | apply the CONTEXTJ rules for U+200C and U+200D (step 8)                |
+| `check_contexto`         | apply the CONTEXTO rules of RFC 5892 Appendix A (registry policy; not part of the UTS #46 criteria) |
+| `verify_dns_length`      | in toAscii, each A-label is 1-63 octets and the domain excluding the root label and its dot is 1-253 octets (section 4.2 step 4) |
+| `ignore_invalid_punycode`| suppress errors from failed Punycode decoding of A-labels              |
+
+### `IdnaViolations`
+
+The set of violations found during processing. Field names
+correspond to the status codes of IdnaTestV2:
+
+| Field                            | Code  | Condition                                              |
+|----------------------------------|-------|--------------------------------------------------------|
+| `punycode`                       | P4    | A-label contains non-ASCII, fails decoding, or decodes to an empty or all-ASCII label |
+| `not_nfc`                        | V1    | label is not in NFC                                    |
+| `hyphen_positions_34`            | V2    | U+002D in both the third and fourth positions          |
+| `hyphen_edge`                    | V3    | label begins or ends with U+002D                       |
+| `xn_prefix`                      | V4    | label begins with "xn--" where prohibited              |
+| `dot_in_label`                   | V5    | label contains U+002E                                  |
+| `leading_mark`                   | V6    | label begins with a combining mark                     |
+| `disallowed`                     | V7    | label contains a code point whose status is not valid (or deviation under nontransitional processing) |
+| `std3`                           | U1    | ASCII code point outside `[a-z0-9-]` under the STD3 rules |
+| `bidi_1` - `bidi_6`              | B1-B6 | RFC 5893 criteria 1-6                                  |
+| `contextj_zwnj` / `contextj_zwj` | C1/C2 | RFC 5892 Appendix A.1 / A.2                            |
+| `contexto_*`                     | C3-C9 | RFC 5892 Appendix A.3-A.9 (only with `check_contexto`) |
+| `punycode_encode`                | A3    | Punycode encoding failed in toAscii                    |
+| `domain_length`                  | A4_1  | domain length outside 1-253 octets                     |
+| `label_length`                   | A4_2  | label length outside 1-63 octets in toAscii            |
+| `empty_label`                    | X4_2  | empty label other than a trailing root label in toUnicode |
+
+`IdnaViolations.any()` returns true when any field is set;
+`count()` returns the number of set fields.
+
+### `toAsciiAlloc` / `toUnicodeAlloc`
+
+```zig
+pub fn toAsciiAlloc(allocator: Allocator, options: IdnaOptions, input: []const u8) (IdnaError || Allocator.Error)![]u8;
+pub fn toUnicodeAlloc(allocator: Allocator, options: IdnaOptions, input: []const u8) (IdnaError || Allocator.Error)![]u8;
+pub fn toAsciiInto(allocator: Allocator, buf: []u8, options: IdnaOptions, input: []const u8) (IdnaError || Allocator.Error)![]u8;
+pub fn toUnicodeInto(allocator: Allocator, buf: []u8, options: IdnaOptions, input: []const u8) (IdnaError || Allocator.Error)![]u8;
+```
+
+Convert a domain name to its ASCII form (A-labels) or
+Unicode form (U-labels). Input must be well-formed UTF-8.
+The strict entry points return an error naming the first
+violation class when the domain is not valid, in this
+priority order: `PunycodeError`, `DisallowedCodePoint`,
+`Std3Violation`, `NotNormalized`, `LeadingCombiningMark`,
+`HyphenViolation`, `DotInLabel`, `ContextViolation`,
+`BidiViolation`, `EmptyLabel`, `LabelTooLong`,
+`DomainTooLong`. The `Into` forms write into `buf` and
+fail with `error.NoSpaceLeft` when it is too small.
+
+### Detailed conversion
+
+```zig
+pub const IdnaDetailedResult = struct { text: []u8, violations: IdnaViolations };
+pub const IdnaCodePointResult = struct { code_points: []u21, violations: IdnaViolations };
+
+pub fn toAsciiDetailedAlloc(allocator: Allocator, options: IdnaOptions, input: []const u8) (IdnaError || Allocator.Error)!IdnaDetailedResult;
+pub fn toUnicodeDetailedAlloc(allocator: Allocator, options: IdnaOptions, input: []const u8) (IdnaError || Allocator.Error)!IdnaDetailedResult;
+pub fn toAsciiCodePointsAlloc(allocator: Allocator, options: IdnaOptions, input: []const u21) (IdnaError || Allocator.Error)!IdnaCodePointResult;
+pub fn toUnicodeCodePointsAlloc(allocator: Allocator, options: IdnaOptions, input: []const u21) (IdnaError || Allocator.Error)!IdnaCodePointResult;
+```
+
+Detailed entry points always produce a converted result
+and report every violation found (UTS #46 section 4.3).
+A label that fails Punycode encoding is left unencoded in
+the output. The code point forms accept surrogate code
+points, which are processed as disallowed code points and
+cannot be Punycode-encoded; code points above U+10FFFF
+fail with `error.InvalidCodePoint`. The caller owns the
+returned text or code points.
+
+### `validateDomain`
+
+```zig
+pub fn validateDomain(allocator: Allocator, options: IdnaOptions, input: []const u8) (IdnaError || Allocator.Error)!IdnaViolations;
+```
+
+Validate a domain name under `options`, returning every
+violation found. Validation applies the section 4
+processing and validity criteria and, when
+`verify_dns_length` is set, the DNS length limits on the
+ASCII form.
+
+### `IdnaError`
+
+```zig
+pub const IdnaError = error{
+    InvalidUtf8, InvalidCodePoint, PunycodeError,
+    DisallowedCodePoint, Std3Violation, NotNormalized,
+    LeadingCombiningMark, HyphenViolation, DotInLabel,
+    ContextViolation, BidiViolation, EmptyLabel,
+    LabelTooLong, DomainTooLong, NoSpaceLeft,
+};
+```
+
 ## UTF-8 utilities
 
 ### `isValidUtf8`
@@ -453,28 +701,40 @@ points, and values above U+10FFFF are rejected.
 | `-Dcase-folding` | true    | folding functions rejected at compile time; folding tables omitted |
 | `-Dcase-mapping` | true    | mapping functions rejected at compile time; mapping tables omitted |
 | `-Dsegmentation` | true    | iterators rejected at compile time; class tables omitted     |
+| `-Dcollation`    | true    | collation functions rejected at compile time; DUCET tables omitted |
+| `-Didna`         | true    | IDNA functions rejected at compile time; mapping/property tables omitted |
 
 Canonical forms (NFC, NFD) are always available. Selecting an
 excluded feature is a compile error naming the required option.
 
 ## Conformance
 
-| Suite                  | Cases  | Result |
-|------------------------|--------|--------|
-| NormalizationTest.txt  | 19,965 | pass   |
-| WordBreakTest.txt      | 1,826  | pass   |
-| SentenceBreakTest.txt  | 512    | pass   |
-| LineBreakTest.txt      | 16,672 | pass   |
+| Suite                            | Cases   | Result |
+|----------------------------------|---------|--------|
+| NormalizationTest.txt            | 19,965  | pass   |
+| WordBreakTest.txt                | 1,826   | pass   |
+| SentenceBreakTest.txt            | 512     | pass   |
+| LineBreakTest.txt                | 16,672  | pass   |
+| CollationTest_NON_IGNORABLE.txt  | 206,316 | pass   |
+| CollationTest_SHIFTED.txt        | 227,831 | pass   |
+| IdnaTestV2.txt                   | 6,389   | pass   |
 
 Normalization conformance covers UAX #15 clauses C1-C5 for all
 four forms (19,965 cases, 598,950 assertions including
 quick-check agreement). Segmentation conformance covers the
 UAX #29 default rules and the UAX #14 line-breaking rules
-for the pinned Unicode version.
+for the pinned Unicode version. Collation conformance checks
+each CollationTest line for ordering against its predecessor
+at identical strength and for exact sort-key levels against
+the bracketed keys in the file. IDNA conformance checks exact
+toUnicode, toAsciiN, and toAsciiT strings and status code
+sets for every IdnaTestV2 case, with the STD3 rules on and
+off; a third pass enables CONTEXTO and verifies that strings
+and non-CONTEXTO codes still match.
 
 ## Stability
 
-Version 0.2.0. The API may change in 0.x releases; changes are
+Version 0.3.0. The API may change in 0.x releases; changes are
 recorded in the changelog. Unicode data updates follow Unicode
 version releases and do not change mappings for previously
 assigned code points (Unicode stability policy).

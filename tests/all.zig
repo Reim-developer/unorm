@@ -7,3 +7,7 @@ test {
     _ = @import("adversarial.zig");
     _ = @import("regressions.zig");
 }
+
+test {
+    _ = @import("readme_snippets.zig");
+}

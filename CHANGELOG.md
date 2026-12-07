@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.3.0 — 2026-12-07
+
+- Collation (UTS #10): `sortKeyAlloc`, `sortKeyInto`,
+  `collateCompare`, and code point variants over the
+  DUCET. Sort keys at strengths primary through identical;
+  variable weighting alternates non-ignorable, shifted,
+  blanked, and shift-trimmed; backwards secondary ordering;
+  case level and caseFirst ordering. Contractions use the
+  discontiguous extension of S2.1; unassigned and CJK code
+  points receive the implicit weights of section 10.1.3
+  (Tangut, Nushu, Khitan, core-Han/other-Han split).
+  Comparison is invariant under canonical equivalence.
+  Conformance: CollationTest_NON_IGNORABLE.txt (206,316
+  cases) and CollationTest_SHIFTED.txt (227,831 cases)
+  pass in full, including exact sort-key levels. New build
+  option `-Dcollation` (default true).
+- IDNA (UTS #46): `toAsciiAlloc`, `toUnicodeAlloc`,
+  `Into` variants, detailed entry points reporting an
+  `IdnaViolations` set, code point variants, and
+  `validateDomain`. Processing covers IdnaMappingTable
+  mapping (with the transitional U+1E9E special case), NFC
+  normalization, Punycode (RFC 3492) A-label conversion,
+  and the IDNA2008 validity criteria: hyphen rules,
+  leading combining marks, code point status, STD3 rules,
+  CONTEXTJ, optional CONTEXTO, RFC 5893 bidi criteria, and
+  DNS length limits. Conformance: IdnaTestV2.txt (6,389
+  cases) passes in full for toUnicode, toAsciiN, and
+  toAsciiT strings and status codes, with the STD3 rules
+  on and off. New build option `-Didna` (default true).
+- Performance: collation scratch space uses stack-backed
+  small buffers and already-NFD input skips the
+  normalization pipeline; IDNA mapping and NFC have ASCII
+  and already-NFC fast paths and labels are slices of the
+  normalized string. `zig build bench` covers collation
+  key generation and comparison and IDNA conversion;
+  measurements are recorded in docs/performance.md.
+- Examples: `collation_sort` and `idna_convert`.
+- Regressions 006-008: identical-level code point order,
+  shifted quaternary weight of primary-only elements, and
+  A-labels decoding to empty or all-ASCII labels.
+
 ## 0.2.0 — 2026-12-07
 
 - Line breaking (UAX #14): `LineBreakIterator` yields spans
