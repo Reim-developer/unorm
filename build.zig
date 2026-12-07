@@ -1,0 +1,88 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const enable_nfkc = b.option(bool, "nfkc", "Include NFKC/NFKD compatibility tables") orelse true;
+    const enable_segmentation = b.option(bool, "segmentation", "Include UAX #29 word/sentence segmentation") orelse true;
+    const enable_case_folding = b.option(bool, "case-folding", "Include case folding tables") orelse true;
+
+    const options = b.addOptions();
+    options.addOption(bool, "enable_nfkc", enable_nfkc);
+    options.addOption(bool, "enable_segmentation", enable_segmentation);
+    options.addOption(bool, "enable_case_folding", enable_case_folding);
+
+    // Code generation: UCD data files -> tables.zig.
+    const gen = b.addExecutable(.{
+        .name = "gen_tables",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/gen_tables.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseFast,
+        }),
+    });
+    const gen_run = b.addRunArtifact(gen);
+    gen_run.addDirectoryArg(b.path("data/ucd"));
+    const tables_file = gen_run.addOutputFileArg("tables.zig");
+    gen_run.addArg(if (enable_nfkc) "--nfkc" else "--no-nfkc");
+    gen_run.addArg(if (enable_segmentation) "--segmentation" else "--no-segmentation");
+    gen_run.addArg(if (enable_case_folding) "--case-folding" else "--no-case-folding");
+
+    const tables_module = b.createModule(.{
+        .root_source_file = tables_file,
+    });
+
+    const unorm_module = b.addModule("unorm", .{
+        .root_source_file = b.path("src/unorm.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    unorm_module.addImport("tables", tables_module);
+    unorm_module.addImport("build_options", options.createModule());
+
+    const test_step = b.step("test", "Run all tests including Unicode conformance suites");
+    const tests = b.addTest(.{
+        .name = "unorm-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/all.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    tests.root_module.addImport("unorm", unorm_module);
+    tests.root_module.addAnonymousImport("NormalizationTest.txt", .{
+        .root_source_file = b.path("data/conformance/NormalizationTest.txt"),
+    });
+    tests.root_module.addAnonymousImport("WordBreakTest.txt", .{
+        .root_source_file = b.path("data/conformance/WordBreakTest.txt"),
+    });
+    tests.root_module.addAnonymousImport("SentenceBreakTest.txt", .{
+        .root_source_file = b.path("data/conformance/SentenceBreakTest.txt"),
+    });
+    tests.root_module.addAnonymousImport("differential.txt", .{
+        .root_source_file = b.path("tests/data/differential.txt"),
+    });
+    const run_tests = b.addRunArtifact(tests);
+    test_step.dependOn(&run_tests.step);
+
+    const examples_step = b.step("examples", "Build and run all examples");
+    const example_names = [_][]const u8{
+        "filename_canonical",
+        "search_key",
+        "word_count",
+    };
+    for (example_names) |name| {
+        const exe = b.addExecutable(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        exe.root_module.addImport("unorm", unorm_module);
+        const run = b.addRunArtifact(exe);
+        examples_step.dependOn(&run.step);
+    }
+}

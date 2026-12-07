@@ -1,0 +1,171 @@
+//! Lookups over the generated Unicode data tables: canonical
+//! combining class, decomposition, composition, quick-check
+//! values, and Hangul syllable arithmetic (UAX #15 Section 3).
+
+const std = @import("std");
+const tables = @import("tables");
+const build_options = @import("build_options");
+
+/// Canonical combining class of a code point (0 for starters).
+pub inline fn ccc(cp: u21) u8 {
+    return tables.ccc(cp);
+}
+
+/// Quick-check value of a code point for one normalization form.
+pub const QuickCheck = enum(u2) { yes = 0, no = 1, maybe = 2 };
+
+/// Normalization forms (UAX #15).
+pub const Form = enum {
+    nfc,
+    nfd,
+    nfkc,
+    nfkd,
+
+    /// True for the composed forms (NFC, NFKC).
+    pub fn isComposed(self: Form) bool {
+        return self == .nfc or self == .nfkc;
+    }
+
+    /// True for the compatibility forms (NFKC, NFKD).
+    pub fn isCompatibility(self: Form) bool {
+        return self == .nfkc or self == .nfkd;
+    }
+};
+
+/// Quick-check value of `cp` for `form`.
+pub inline fn quickCheck(form: Form, cp: u21) QuickCheck {
+    const shift: u3 = switch (form) {
+        .nfc => 0,
+        .nfd => 2,
+        .nfkc => 4,
+        .nfkd => 6,
+    };
+    return @fromBackingInt(@intCast(@as(u2, @truncate(tables.quick_check(cp) >> shift))));
+}
+
+// Hangul syllable constants (Unicode Standard, Section 3.12).
+const s_base: u32 = 0xAC00;
+const l_base: u32 = 0x1100;
+const v_base: u32 = 0x1161;
+const t_base: u32 = 0x11A7;
+const l_count: u32 = 19;
+const v_count: u32 = 21;
+const t_count: u32 = 28;
+const n_count: u32 = v_count * t_count;
+const s_count: u32 = l_count * n_count;
+
+/// Maximum length of a fully expanded decomposition. The longest
+/// compatibility expansion in Unicode 16.0.0 is 18 code points;
+/// 32 provides margin.
+pub const max_decomp_len = 32;
+
+/// Write the full decomposition of `cp` for `form` into `buf` and
+/// return the slice. Code points without a decomposition map to
+/// themselves.
+pub fn decompose(form: Form, cp: u21, buf: *[max_decomp_len]u21) []const u21 {
+    if (cp >= s_base and cp < s_base + s_count) {
+        const s_index = cp - s_base;
+        buf[0] = @intCast(l_base + s_index / n_count);
+        buf[1] = @intCast(v_base + (s_index % n_count) / t_count);
+        const t = s_index % t_count;
+        if (t == 0) return buf[0..2];
+        buf[2] = @intCast(t_base + t);
+        return buf[0..3];
+    }
+    if (form.isCompatibility()) {
+        // Callers guarantee the form is enabled: public entry
+        // points reject compatibility forms at compile time
+        // when the nfkc build option is false.
+        if (comptime build_options.enable_nfkc) {
+            if (lookupDecomp(&tables.compat_decomp, &tables.compat_decomp_blob, cp)) |seq| {
+                @memcpy(buf[0..seq.len], seq);
+                return buf[0..seq.len];
+            }
+        } else unreachable;
+    } else {
+        if (lookupDecomp(&tables.canon_decomp, &tables.canon_decomp_blob, cp)) |seq| {
+            @memcpy(buf[0..seq.len], seq);
+            return buf[0..seq.len];
+        }
+    }
+    buf[0] = cp;
+    return buf[0..1];
+}
+
+fn lookupDecomp(entries: []const tables.DecompEntry, blob: []const u21, cp: u21) ?[]const u21 {
+    var lo: usize = 0;
+    var hi: usize = entries.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (entries[mid].cp < cp) {
+            lo = mid + 1;
+        } else if (entries[mid].cp > cp) {
+            hi = mid;
+        } else {
+            const e = entries[mid];
+            return blob[e.offset..][0..e.len];
+        }
+    }
+    return null;
+}
+
+/// Compose a starter and a following code point into their primary
+/// composite, if one exists. Applies Hangul composition
+/// algorithmically and the composition mapping table otherwise.
+pub fn compose(starter: u21, second: u21) ?u21 {
+    // Hangul L + V.
+    if (starter >= l_base and starter < l_base + l_count and
+        second >= v_base and second < v_base + v_count)
+    {
+        const l_index = starter - l_base;
+        const v_index = second - v_base;
+        return @intCast(s_base + (l_index * v_count + v_index) * t_count);
+    }
+    // Hangul LV + T.
+    if (starter >= s_base and starter < s_base + s_count and
+        (starter - s_base) % t_count == 0 and
+        second > t_base and second < t_base + t_count)
+    {
+        return @intCast(@as(u32, starter) + (second - t_base));
+    }
+    const key = (@as(u64, starter) << 21) | second;
+    const pairs = &tables.composition_pairs;
+    var lo: usize = 0;
+    var hi: usize = pairs.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (pairs[mid].key < key) {
+            lo = mid + 1;
+        } else if (pairs[mid].key > key) {
+            hi = mid;
+        } else {
+            return pairs[mid].composite;
+        }
+    }
+    return null;
+}
+
+test "hangul decompose and compose" {
+    const t = std.testing;
+    var buf: [max_decomp_len]u21 = undefined;
+    // U+AC01 = U+1100 U+1161 U+11A8
+    try t.expectEqualSlices(u21, &.{ 0x1100, 0x1161, 0x11A8 }, decompose(.nfd, 0xAC01, &buf));
+    try t.expectEqualSlices(u21, &.{ 0x1100, 0x1161 }, decompose(.nfd, 0xAC00, &buf));
+    try t.expectEqual(@as(?u21, 0xAC00), compose(0x1100, 0x1161));
+    try t.expectEqual(@as(?u21, 0xAC01), compose(0xAC00, 0x11A8));
+    try t.expectEqual(@as(?u21, null), compose(0xAC01, 0x11A8));
+}
+
+test "table decompose and compose" {
+    const t = std.testing;
+    var buf: [max_decomp_len]u21 = undefined;
+    try t.expectEqualSlices(u21, &.{ 0x0041, 0x030A }, decompose(.nfd, 0x00C5, &buf));
+    try t.expectEqual(@as(?u21, 0x00C5), compose(0x0041, 0x030A));
+    // U+212B ANGSTROM SIGN decomposes canonically to U+00C5, then to
+    // 0041 030A; it is a composition exclusion and never composes.
+    try t.expectEqualSlices(u21, &.{ 0x0041, 0x030A }, decompose(.nfd, 0x212B, &buf));
+    // U+0344: excluded composite of 0308 0301.
+    try t.expectEqual(@as(?u21, null), compose(0x0308, 0x0301));
+    try t.expectEqual(@as(u8, 230), ccc(0x0301));
+    try t.expectEqual(@as(u8, 0), ccc(0x0041));
+}
