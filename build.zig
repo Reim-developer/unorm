@@ -41,6 +41,28 @@ pub fn build(b: *std.Build) void {
     unorm_module.addImport("tables", tables_module);
     unorm_module.addImport("build_options", options.createModule());
 
+    // Benchmarks always measure optimized code, independent of
+    // the -Doptimize setting used for tests and examples.
+    const bench_step = b.step("bench", "Run throughput benchmarks (ReleaseFast)");
+    const bench_module = b.createModule(.{
+        .root_source_file = b.path("src/unorm.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    bench_module.addImport("tables", tables_module);
+    bench_module.addImport("build_options", options.createModule());
+    const bench = b.addExecutable(.{
+        .name = "unorm-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/bench.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+        }),
+    });
+    bench.root_module.addImport("unorm", bench_module);
+    const run_bench = b.addRunArtifact(bench);
+    bench_step.dependOn(&run_bench.step);
+
     const test_step = b.step("test", "Run all tests including Unicode conformance suites");
     const tests = b.addTest(.{
         .name = "unorm-tests",
