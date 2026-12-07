@@ -16,10 +16,10 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-UNICODE_VERSION = "16.0.0"
+UNICODE_VERSION = "18.0.0"
 UCD_BASE = f"https://www.unicode.org/Public/{UNICODE_VERSION}/ucd"
-UCA_BASE = f"https://www.unicode.org/Public/UCA/{UNICODE_VERSION}"
-IDNA_BASE = f"https://www.unicode.org/Public/idna/{UNICODE_VERSION}"
+UCA_BASE = f"https://www.unicode.org/Public/{UNICODE_VERSION}/uca"
+IDNA_BASE = f"https://www.unicode.org/Public/{UNICODE_VERSION}/idna"
 
 # (remote URL, local path relative to data/)
 FILES = [
