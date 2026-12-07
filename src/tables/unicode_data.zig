@@ -161,7 +161,7 @@ const n_count: u32 = v_count * t_count;
 const s_count: u32 = l_count * n_count;
 
 /// Maximum length of a fully expanded decomposition. The longest
-/// compatibility expansion in Unicode 16.0.0 is 18 code points;
+/// compatibility expansion in Unicode 18.0.0 is 18 code points;
 /// 32 provides margin.
 pub const max_decomp_len = 32;
 
@@ -426,15 +426,21 @@ pub inline fn isCaseIgnorable(cp: u21) bool {
 // ---------------------------------------------------------------------
 
 /// One collation element: primary, secondary, and tertiary
-/// weights (UTS #10 Section 3.1).
+/// weights (UTS #10 Section 3.1), a quaternary weight
+/// override (0 = derive), and per-element flags
+/// (`collation_flag_variable`, `collation_flag_fffe`).
 pub const CollationElement = tables.CollationElement;
+
+pub const collation_flag_variable: u8 = tables.collation_flag_variable;
+pub const collation_flag_fffe: u8 = tables.collation_flag_fffe;
 
 /// Implicit-weight classes of UTS #10 Table 16.
 pub const ImplicitClass = tables.ImplicitClass;
 
 /// The largest primary weight of a variable collation
-/// element (UTS #10 Section 4.2): an element is variable
-/// exactly when its primary weight is in 1..max_variable.
+/// element (UTS #10 Section 4.2). Variability itself is
+/// recorded per element in the `collation_flag_variable`
+/// flag.
 pub const collation_max_variable: u16 = if (build_options.enable_collation)
     tables.collation_max_variable
 else
@@ -506,17 +512,13 @@ pub inline fn implicitClass(cp: u21) ImplicitClass {
 /// Write the two implicit collation elements of `cp` into
 /// `buf` and return them (UTS #10 Section 10.1.3): a pair
 /// [.AAAA.0020.0002][.BBBB.0000.0000] derived from the code
-/// point and its implicit-weight class.
+/// point and its implicit-weight class parameters.
 pub fn implicitCes(cp: u21, buf: *[2]CollationElement) []const CollationElement {
     const c: u32 = cp;
-    const aaaa: u16, const bbbb: u16 = switch (implicitClass(cp)) {
-        .tangut => .{ 0xFB00, @intCast((c - 0x17000) | 0x8000) },
-        .nushu => .{ 0xFB01, @intCast((c - 0x1B170) | 0x8000) },
-        .khitan => .{ 0xFB02, @intCast((c - 0x18B00) | 0x8000) },
-        .han_core => .{ @intCast(0xFB40 + (c >> 15)), @intCast((c & 0x7FFF) | 0x8000) },
-        .han_other => .{ @intCast(0xFB80 + (c >> 15)), @intCast((c & 0x7FFF) | 0x8000) },
-        .other => .{ @intCast(0xFBC0 + (c >> 15)), @intCast((c & 0x7FFF) | 0x8000) },
-    };
+    const params = tables.collation_implicit_params[@backingInt(implicitClass(cp))];
+    const rel = c - params.base;
+    const aaaa: u16 = params.aaaa + @as(u16, @intCast(rel >> 15));
+    const bbbb: u16 = @intCast((rel & 0x7FFF) | 0x8000);
     buf[0] = .{ .primary = aaaa, .secondary = 0x0020, .tertiary = 0x0002 };
     buf[1] = .{ .primary = bbbb, .secondary = 0, .tertiary = 0 };
     return buf[0..2];
@@ -652,12 +654,12 @@ test "line break and case mapping tables" {
 
 test "collation tables" {
     const t = std.testing;
-    try t.expectEqual(@as(u16, 0x2129), collation_max_variable);
+    try t.expectEqual(@as(u16, 0x221F), collation_max_variable);
     try t.expectEqualSlices(CollationElement, &.{
-        .{ .primary = 0x2380, .secondary = 0x0020, .tertiary = 0x0002 },
+        .{ .primary = 0x2485, .secondary = 0x0020, .tertiary = 0x0002 },
     }, collationCes('a').?);
     try t.expectEqualSlices(CollationElement, &.{
-        .{ .primary = 0x2380, .secondary = 0x0020, .tertiary = 0x0008 },
+        .{ .primary = 0x2485, .secondary = 0x0020, .tertiary = 0x0008 },
     }, collationCes('A').?);
     // U+00E6 LATIN SMALL LETTER AE expands to three elements.
     try t.expectEqual(@as(usize, 3), collationCes(0x00E6).?.len);
@@ -670,7 +672,7 @@ test "collation tables" {
         .{ .primary = 0xCE2D, .secondary = 0, .tertiary = 0 },
     }, implicitCes(0x4E2D, &buf));
     // U+17000 TANGUT IDEOGRAPH-17000.
-    try t.expectEqual(ImplicitClass.tangut, implicitClass(0x17000));
+    try t.expectEqual(ImplicitClass.implicit_fb00, implicitClass(0x17000));
     try t.expectEqualSlices(CollationElement, &.{
         .{ .primary = 0xFB00, .secondary = 0x0020, .tertiary = 0x0002 },
         .{ .primary = 0x8000, .secondary = 0, .tertiary = 0 },
@@ -681,8 +683,8 @@ test "collation tables" {
     try t.expect(collationHasContraction(0x006C));
     try t.expect(!collationHasContraction(0x0061));
     try t.expectEqualSlices(CollationElement, &.{
-        .{ .primary = 0x24BC, .secondary = 0x0020, .tertiary = 0x0002 },
-        .{ .primary = 0, .secondary = 0x011E, .tertiary = 0x0002 },
+        .{ .primary = 0x25DB, .secondary = 0x0020, .tertiary = 0x0002 },
+        .{ .primary = 0, .secondary = 0x011F, .tertiary = 0x0002 },
     }, collationContractionCes(&.{ 0x006C, 0x00B7 }).?);
     try t.expectEqual(@as(?[]const CollationElement, null), collationContractionCes(&.{ 0x006C, 0x0061 }));
 }

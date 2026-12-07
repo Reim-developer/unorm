@@ -119,6 +119,21 @@ pub fn build(b: *std.Build) void {
     const run_unit_tests = b.addRunArtifact(unit_tests);
     test_step.dependOn(&run_unit_tests.step);
 
+    // Generator unit tests: the table generator's data-driven
+    // derivations (implicit-weight classes) are tested
+    // directly so a future Unicode bump cannot silently
+    // break them.
+    const gen_tests = b.addTest(.{
+        .name = "gen-tables-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/gen_tables.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const run_gen_tests = b.addRunArtifact(gen_tests);
+    test_step.dependOn(&run_gen_tests.step);
+
     const examples_step = b.step("examples", "Build and run all examples");
     const example_names = [_][]const u8{
         "filename_canonical",

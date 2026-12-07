@@ -92,7 +92,7 @@ const Ucd = struct {
     lb_values: std.ArrayList([]const u8) = .empty,
     eaw_values: std.ArrayList([]const u8) = .empty,
     // Collation (UTS #10 DUCET).
-    ce_single: std.AutoHashMap(u21, []const Ce),
+    ce_single: std.AutoHashMap(u21, []Ce),
     ce_contractions: std.ArrayList(Contraction) = .empty,
     implicit_ranges: std.ArrayList(ImplicitRange) = .empty,
     unified_ideograph: [max_cp]bool = @splat(false),
@@ -109,11 +109,22 @@ const Ucd = struct {
 };
 
 /// One collation element as parsed from allkeys.txt.
-const Ce = struct { primary: u16, secondary: u16, tertiary: u16, variable: bool };
+/// `variable` records the DUCET `*` marker; `quaternary`
+/// is a shifted-alternate quaternary weight override
+/// (0 = derive from the element kind), resolved after
+/// parsing by resolveVariableWeights.
+const Ce = struct {
+    primary: u16,
+    secondary: u16,
+    tertiary: u16,
+    variable: bool,
+    quaternary: u16 = 0,
+    fffe: bool = false,
+};
 
 /// One DUCET contraction: a code point sequence of length 2
 /// or 3 mapping to a collation element sequence.
-const Contraction = struct { cps: [3]u21, len: u8, ces: []const Ce };
+const Contraction = struct { cps: [3]u21, len: u8, ces: []Ce };
 
 /// One @implicitweights range of allkeys.txt: code points in
 /// the range take first implicit primary weight `aaaa` with
@@ -341,9 +352,8 @@ fn findValue(values: []const []const u8, v: []const u8) ?u8 {
 /// contractions, and @implicitweights ranges. Verifies the
 /// UTS #10 well-formedness conditions the runtime relies on:
 /// WF1 (no zero secondary weight with a nonzero tertiary
-/// weight) and WF4 (variable primary weights form the range
-/// 1..maxvariable, so the runtime can test variability by
-/// range instead of storing a per-element flag).
+/// weight) and the variable-weight resolution of
+/// resolveVariableWeights.
 fn parseAllKeys(allocator: Allocator, ucd: *Ucd, data: []const u8) !void {
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |raw_line| {
@@ -357,18 +367,11 @@ fn parseAllKeys(allocator: Allocator, ucd: *Ucd, data: []const u8) !void {
             if (fields.len < 2) return error.BadImplicitWeights;
             const range = try parseRange(fields[0]);
             const aaaa = try std.fmt.parseInt(u16, fields[1], 16);
-            // Second-weight bases of UTS #10 Table 16.
-            const base: u32 = switch (aaaa) {
-                0xFB00 => 0x17000, // Tangut
-                0xFB01 => 0x1B170, // Nushu
-                0xFB02 => 0x18B00, // Khitan Small Script
-                else => return error.BadImplicitWeights,
-            };
             try ucd.implicit_ranges.append(allocator, .{
                 .lo = range.lo,
                 .hi = range.hi,
                 .aaaa = aaaa,
-                .base = base,
+                .base = 0, // resolved by buildImplicitClasses
             });
             continue;
         }
@@ -402,6 +405,13 @@ fn parseAllKeys(allocator: Allocator, ucd: *Ucd, data: []const u8) !void {
         if (ces.items.len == 0) return error.BadCe;
         const owned = try ces.toOwnedSlice(allocator);
         if (cps.len == 1) {
+            // U+FFFE is the collation segment separator
+            // (UTS #10 Section 10.1.5): mark its
+            // elements so backwards secondary comparison
+            // can segment on them.
+            if (cps[0] == 0xFFFE) {
+                for (owned) |*ce| ce.fffe = true;
+            }
             try ucd.ce_single.put(cps[0], owned);
         } else {
             if (cps.len > 3) return error.ContractionTooLong;
@@ -414,20 +424,49 @@ fn parseAllKeys(allocator: Allocator, ucd: *Ucd, data: []const u8) !void {
             });
         }
     }
-    // WF4: variability is exactly the primary range
-    // 1..maxvariable.
+    try resolveVariableWeights(ucd);
+}
+
+/// Resolve per-element variable flags and quaternary
+/// overrides (UTS #10 Sections 4 and 10.1.5). An element
+/// is variable when the DUCET marks it with `*`.
+/// Elements whose primary weight lies in 1..maxvariable
+/// without the marker sit on a reserved primary weight
+/// below the primary weight range (U+FFFE at 0200): they
+/// keep their weights at levels 1-3 under shifted
+/// alternate handling but carry the quaternary weight
+/// 0001 instead of FFFF. The guard below rejects an
+/// unmarked in-range element at or above the smallest
+/// marked primary weight: such data would need a spec
+/// review rather than silent reclassification.
+fn resolveVariableWeights(ucd: *Ucd) !void {
+    var min_marked: u16 = std.math.maxInt(u16);
     var it = ucd.ce_single.valueIterator();
     while (it.next()) |seq| {
         for (seq.*) |ce| {
-            const in_range = ce.primary >= 1 and ce.primary <= ucd.max_variable;
-            if (in_range != ce.variable) return error.Wf4Violation;
+            if (ce.variable and ce.primary < min_marked) min_marked = ce.primary;
         }
     }
     for (ucd.ce_contractions.items) |contraction| {
         for (contraction.ces) |ce| {
-            const in_range = ce.primary >= 1 and ce.primary <= ucd.max_variable;
-            if (in_range != ce.variable) return error.Wf4Violation;
+            if (ce.variable and ce.primary < min_marked) min_marked = ce.primary;
         }
+    }
+    const resolve = struct {
+        fn one(ce: *Ce, max_variable: u16, min_marked_: u16) !void {
+            if (ce.variable) return;
+            if (ce.primary >= 1 and ce.primary <= max_variable) {
+                if (ce.primary >= min_marked_) return error.UnmarkedVariableWeight;
+                ce.quaternary = 0x0001;
+            }
+        }
+    }.one;
+    var it2 = ucd.ce_single.valueIterator();
+    while (it2.next()) |seq| {
+        for (seq.*) |*ce| try resolve(ce, ucd.max_variable, min_marked);
+    }
+    for (ucd.ce_contractions.items) |contraction| {
+        for (contraction.ces) |*ce| try resolve(ce, ucd.max_variable, min_marked);
     }
 }
 
@@ -834,30 +873,79 @@ fn emitFixedClassEnum(
     try writer.writeAll("};\n");
 }
 
-/// Implicit-weight classes of UTS #10 Table 16, in enum
-/// order. The runtime derives the implicit weight pair from
-/// the class and the code point.
-const implicit_class_tags = [_][]const u8{
-    "other", "tangut", "nushu", "khitan", "han_core", "han_other",
-};
+/// One implicit-weight class (UTS #10 Table 16): code
+/// points of the class take first implicit primary weight
+/// `aaaa + ((cp - base) >> 15)` and second weight
+/// `((cp - base) & 0x7FFF) | 0x8000`.
+const ImplicitClassDef = struct { aaaa: u16, base: u32 };
 
-fn implicitClassOf(ucd: *const Ucd, cp: u32) u8 {
+/// Build the implicit-weight class list from the parsed
+/// @implicitweights ranges: class 0 is the residual class
+/// (AAAA base FBC0), then one class per distinct AAAA in
+/// ascending order with base = the smallest range start
+/// for that AAAA, then the core and other Han classes
+/// (FB40, FB80). The list is derived entirely from
+/// allkeys.txt, so a Unicode version that adds an
+/// implicit class needs no generator change. A range
+/// spanning 0x8000 or more code points from its class
+/// base would carry into the next AAAA value and is
+/// rejected.
+fn buildImplicitClasses(allocator: Allocator, ucd: *const Ucd) ![]ImplicitClassDef {
+    return implicitClassesFromRanges(allocator, ucd.implicit_ranges.items);
+}
+
+/// Derive the implicit-weight classes from the
+/// @implicitweights ranges: the residual class first,
+/// then one class per distinct AAAA value in ascending
+/// order with base = the minimum range low bound, then
+/// the two Han classes. A class whose ranges span
+/// 0x8000 or more code points from its base cannot be
+/// represented by the two-element implicit weight form
+/// and is rejected.
+fn implicitClassesFromRanges(allocator: Allocator, ranges: []const ImplicitRange) ![]ImplicitClassDef {
+    var aaaas: std.ArrayList(u16) = .empty;
+    defer aaaas.deinit(allocator);
+    for (ranges) |range| {
+        if (std.mem.indexOfScalar(u16, aaaas.items, range.aaaa) == null) {
+            try aaaas.append(allocator, range.aaaa);
+        }
+    }
+    std.sort.block(u16, aaaas.items, {}, std.sort.asc(u16));
+    var classes: std.ArrayList(ImplicitClassDef) = .empty;
+    errdefer classes.deinit(allocator);
+    try classes.append(allocator, .{ .aaaa = 0xFBC0, .base = 0 });
+    for (aaaas.items) |aaaa| {
+        var base: u32 = std.math.maxInt(u32);
+        for (ranges) |range| {
+            if (range.aaaa == aaaa and range.lo < base) base = range.lo;
+        }
+        for (ranges) |range| {
+            if (range.aaaa == aaaa and range.hi - base >= 0x8000) {
+                return error.ImplicitRangeTooWide;
+            }
+        }
+        try classes.append(allocator, .{ .aaaa = aaaa, .base = base });
+    }
+    try classes.append(allocator, .{ .aaaa = 0xFB40, .base = 0 });
+    try classes.append(allocator, .{ .aaaa = 0xFB80, .base = 0 });
+    return classes.toOwnedSlice(allocator);
+}
+
+fn implicitClassOf(ucd: *const Ucd, classes: []const ImplicitClassDef, cp: u32) u8 {
     if (ucd.ce_single.contains(@intCast(cp))) return 0;
     if (ucd.gc[cp] != 0) {
         for (ucd.implicit_ranges.items) |range| {
             if (cp >= range.lo and cp <= range.hi) {
-                return switch (range.aaaa) {
-                    0xFB00 => 1,
-                    0xFB01 => 2,
-                    0xFB02 => 3,
-                    else => unreachable,
-                };
+                for (classes, 0..) |class, i| {
+                    if (class.aaaa == range.aaaa and i != 0) return @intCast(i);
+                }
+                unreachable;
             }
         }
     }
     if (ucd.unified_ideograph[cp]) {
         const core = (cp >= 0x4E00 and cp <= 0x9FFF) or (cp >= 0xF900 and cp <= 0xFAFF);
-        return if (core) 4 else 5;
+        return @intCast(if (core) classes.len - 2 else classes.len - 1);
     }
     return 0;
 }
@@ -865,11 +953,22 @@ fn implicitClassOf(ucd: *const Ucd, cp: u32) u8 {
 /// Emit the collation type declarations. Emitted
 /// unconditionally so that a disabled collation build
 /// still resolves the type aliases in unicode_data.zig.
-fn emitCollationTypes(writer: *std.Io.Writer) !void {
-    try writer.writeAll("pub const CollationElement = struct { primary: u16, secondary: u16, tertiary: u16 };\n");
+fn emitCollationTypes(writer: *std.Io.Writer, classes: []const ImplicitClassDef) !void {
+    try writer.writeAll("pub const CollationElement = struct { primary: u16, secondary: u16, tertiary: u16, quaternary: u16 = 0, flags: u8 = 0 };\n");
+    try writer.writeAll("pub const collation_flag_variable: u8 = 1;\n");
+    try writer.writeAll("pub const collation_flag_fffe: u8 = 2;\n");
     try writer.writeAll("pub const ImplicitClass = enum(u8) {\n");
-    for (implicit_class_tags, 0..) |tag, i| {
-        try writer.print("    {s} = {d},\n", .{ tag, i });
+    try writer.writeAll("    other = 0,\n");
+    for (classes[1 .. classes.len - 2], 1..) |class, i| {
+        try writer.print("    implicit_{x:0>4} = {d},\n", .{ class.aaaa, i });
+    }
+    try writer.print("    han_core = {d},\n", .{classes.len - 2});
+    try writer.print("    han_other = {d},\n", .{classes.len - 1});
+    try writer.writeAll("};\n");
+    try writer.writeAll("pub const ImplicitParams = struct { aaaa: u16, base: u32 };\n");
+    try writer.writeAll("pub const collation_implicit_params = [_]ImplicitParams{\n");
+    for (classes) |class| {
+        try writer.print("    .{{ .aaaa = 0x{X}, .base = 0x{X} }},\n", .{ class.aaaa, class.base });
     }
     try writer.writeAll("};\n");
 }
@@ -878,6 +977,13 @@ fn emitCollationTypes(writer: *std.Io.Writer) !void {
 /// blob, per-entry slices, the code point to entry index
 /// table, the contraction table, the has-contraction table,
 /// and the implicit-weight class table.
+fn ceFlags(ce: Ce) u8 {
+    var flags: u8 = 0;
+    if (ce.variable) flags |= 1;
+    if (ce.fffe) flags |= 2;
+    return flags;
+}
+
 fn emitCollationTables(writer: *std.Io.Writer, allocator: Allocator, ucd: *const Ucd) !void {
     // Entry 0 is the empty entry (no explicit mapping).
     var entries: std.ArrayList(struct { offset: u32, len: u8 }) = .empty;
@@ -924,13 +1030,15 @@ fn emitCollationTables(writer: *std.Io.Writer, allocator: Allocator, ucd: *const
         }
     }.lt);
 
+    const implicit_classes = try buildImplicitClasses(allocator, ucd);
+    defer allocator.free(implicit_classes);
     try writer.print("pub const collation_max_variable: u16 = 0x{X};\n", .{ucd.max_variable});
-    try emitCollationTypes(writer);
+    try emitCollationTypes(writer, implicit_classes);
     try writer.writeAll("pub const collation_ce_blob = [_]CollationElement{\n");
     for (blob.items) |ce| {
         try writer.print(
-            "    .{{ .primary = 0x{X}, .secondary = 0x{X}, .tertiary = 0x{X} }},\n",
-            .{ ce.primary, ce.secondary, ce.tertiary },
+            "    .{{ .primary = 0x{X}, .secondary = 0x{X}, .tertiary = 0x{X}, .quaternary = 0x{X}, .flags = {d} }},\n",
+            .{ ce.primary, ce.secondary, ce.tertiary, ce.quaternary, ceFlags(ce) },
         );
     }
     try writer.writeAll("};\n");
@@ -953,7 +1061,7 @@ fn emitCollationTables(writer: *std.Io.Writer, allocator: Allocator, ucd: *const
     try emitBoolStageArrays(writer, allocator, "collation_has_contraction", &has_contraction);
     const implicit = try allocator.alloc(u8, max_cp);
     defer allocator.free(implicit);
-    for (0..max_cp) |i| implicit[i] = implicitClassOf(ucd, @intCast(i));
+    for (0..max_cp) |i| implicit[i] = implicitClassOf(ucd, implicit_classes, @intCast(i));
     try emitStageArrays(writer, allocator, "collation_implicit", @ptrCast(implicit.ptr));
 }
 
@@ -1147,7 +1255,7 @@ pub fn main(init: std.process.Init) !void {
         .special_upper = std.AutoHashMap(u21, []const u21).init(allocator),
         .special_lower = std.AutoHashMap(u21, []const u21).init(allocator),
         .special_title = std.AutoHashMap(u21, []const u21).init(allocator),
-        .ce_single = std.AutoHashMap(u21, []const Ce).init(allocator),
+        .ce_single = std.AutoHashMap(u21, []Ce).init(allocator),
         .idna_mappings = std.AutoHashMap(u21, []const u21).init(allocator),
     };
     // General_Category index 0 is Cn (unassigned).
@@ -1332,7 +1440,15 @@ pub fn main(init: std.process.Init) !void {
     if (enable_collation) {
         try emitCollationTables(w, allocator, ucd);
     } else {
-        try emitCollationTypes(w);
+        // Type declarations only: the residual and Han
+        // classes keep the aliases in unicode_data.zig
+        // resolvable without parsing allkeys.txt.
+        const stub_classes = [_]ImplicitClassDef{
+            .{ .aaaa = 0xFBC0, .base = 0 },
+            .{ .aaaa = 0xFB40, .base = 0 },
+            .{ .aaaa = 0xFB80, .base = 0 },
+        };
+        try emitCollationTypes(w, &stub_classes);
     }
 
     // IDNA type declarations are emitted unconditionally so
@@ -1363,4 +1479,49 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = out_alloc.written() });
+}
+
+test "implicit classes derive from ranges, including unseen AAAA values" {
+    const a = std.testing.allocator;
+    // A synthetic @implicitweights set: the Unicode 18
+    // classes plus a hypothetical FB06 class with two
+    // disjoint ranges, listed out of order. The class
+    // derivation must not depend on the AAAA values
+    // being known in advance.
+    const ranges = [_]ImplicitRange{
+        .{ .lo = 0x3D000, .hi = 0x3FC3F, .aaaa = 0xFB05, .base = 0 },
+        .{ .lo = 0x1B170, .hi = 0x1B2FF, .aaaa = 0xFB02, .base = 0 },
+        .{ .lo = 0x20000, .hi = 0x20FFF, .aaaa = 0xFB06, .base = 0 },
+        .{ .lo = 0x17000, .hi = 0x187FF, .aaaa = 0xFB00, .base = 0 },
+        .{ .lo = 0x18D00, .hi = 0x18D7F, .aaaa = 0xFB00, .base = 0 },
+        .{ .lo = 0x21000, .hi = 0x210FF, .aaaa = 0xFB06, .base = 0 },
+    };
+    const classes = try implicitClassesFromRanges(a, &ranges);
+    defer a.free(classes);
+    try std.testing.expectEqualSlices(ImplicitClassDef, &.{
+        .{ .aaaa = 0xFBC0, .base = 0 },
+        .{ .aaaa = 0xFB00, .base = 0x17000 },
+        .{ .aaaa = 0xFB02, .base = 0x1B170 },
+        .{ .aaaa = 0xFB05, .base = 0x3D000 },
+        .{ .aaaa = 0xFB06, .base = 0x20000 },
+        .{ .aaaa = 0xFB40, .base = 0 },
+        .{ .aaaa = 0xFB80, .base = 0 },
+    }, classes);
+    // The synthetic class's farthest code point stays
+    // representable: rel < 0x8000, so the two-element
+    // form (aaaa + rel>>15, (rel & 0x7FFF) | 0x8000)
+    // round-trips the offset.
+    const rel = 0x210FF - classes[4].base;
+    try std.testing.expect(rel < 0x8000);
+}
+
+test "implicit class wider than the two-element form is rejected" {
+    const a = std.testing.allocator;
+    const ranges = [_]ImplicitRange{
+        .{ .lo = 0x10000, .hi = 0x18000, .aaaa = 0xFB07, .base = 0 },
+    };
+    try std.testing.expectError(
+        error.ImplicitRangeTooWide,
+        implicitClassesFromRanges(a, &ranges),
+    );
 }

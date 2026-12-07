@@ -18,6 +18,10 @@
 //! order would place supplementary code points, whose
 //! lead surrogates span D800..DBFF, before BMP code
 //! points in E000..FFFF, inverting the reference order.)
+//! U+FFFE carries the minimal identical weight, below
+//! every code point (Section 10.1.5), and separates
+//! segments for backwards secondary comparison
+//! (steps S3.6-S3.9).
 //!
 //! `compare` does not materialize sort keys: it generates
 //! the weighted collation elements of both inputs once and
@@ -127,6 +131,10 @@ const WeightedCe = struct {
     tertiary: u16,
     quaternary: u16,
     case_weight: u16,
+    /// True for the element of U+FFFE, the segment
+    /// separator for backwards secondary comparison
+    /// (UTS #10 steps S3.6-S3.9).
+    fffe: bool = false,
 };
 
 const CaseBits = enum { none, lower, upper };
@@ -198,7 +206,7 @@ const Weighter = struct {
         const p = ce.primary;
         const s = ce.secondary;
         const t = ce.tertiary;
-        const variable = p >= 1 and p <= ud.collation_max_variable;
+        const variable = ce.flags & ud.collation_flag_variable != 0;
         var wp: u16 = p;
         var ws: u16 = s;
         var wt: u16 = t;
@@ -229,8 +237,15 @@ const Weighter = struct {
                     // A primary-only element (secondary and
                     // tertiary both zero, as in the second
                     // element of an implicit weight pair)
-                    // contributes no quaternary weight.
-                    if (t != 0) wq = 0xFFFF;
+                    // contributes no quaternary weight. An
+                    // element with a quaternary override
+                    // (U+FFFE) contributes the override
+                    // instead of FFFF.
+                    if (ce.quaternary != 0) {
+                        wq = ce.quaternary;
+                    } else if (t != 0) {
+                        wq = 0xFFFF;
+                    }
                     self.flag = false;
                 }
             },
@@ -264,6 +279,7 @@ const Weighter = struct {
             .tertiary = wt,
             .quaternary = wq,
             .case_weight = if (p != 0) caseWeightOf(t, self.options.case_first) else 0,
+            .fffe = ce.flags & ud.collation_flag_fffe != 0,
         };
     }
 };
@@ -625,18 +641,36 @@ fn levelEffectiveLen(ces: []const WeightedCe, level: Level, options: Options) us
 
 /// Write one level's weights through `writer` (a type with
 /// `writeWeight(u16) !void`). The secondary level is
-/// written in reverse under backwards_secondary.
+/// written in reverse under backwards_secondary: segments
+/// separated by U+FFFE keep forward segment order, and
+/// the weights within each segment are reversed
+/// (UTS #10 steps S3.6-S3.9); the separator's own weight is
+/// written between its segments.
 fn writeLevel(writer: anytype, ces: []const WeightedCe, level: Level, options: Options) !void {
     const effective = levelEffectiveLen(ces, level, options);
     if (level == .secondary and options.backwards_secondary) {
         var remaining = effective;
-        var i = ces.len;
-        while (i > 0 and remaining > 0) {
-            i -= 1;
-            const w = levelWeight(ces[i], level);
-            if (w == 0) continue;
-            try writer.writeWeight(w);
-            remaining -= 1;
+        var seg_start: usize = 0;
+        var i: usize = 0;
+        while (i <= ces.len and remaining > 0) : (i += 1) {
+            if (i < ces.len and !ces[i].fffe) continue;
+            // Segment ces[seg_start..i], reversed.
+            var j = i;
+            while (j > seg_start and remaining > 0) {
+                j -= 1;
+                const w = levelWeight(ces[j], level);
+                if (w == 0) continue;
+                try writer.writeWeight(w);
+                remaining -= 1;
+            }
+            if (i < ces.len and remaining > 0) {
+                const w = levelWeight(ces[i], level);
+                if (w != 0) {
+                    try writer.writeWeight(w);
+                    remaining -= 1;
+                }
+                seg_start = i + 1;
+            }
         }
         return;
     }
@@ -661,10 +695,11 @@ fn writeKey(writer: anytype, options: Options, ces: []const WeightedCe, nfd_cps:
     if (options.strength == .identical) {
         try writer.writeWeight(0);
         for (nfd_cps) |cp| {
+            const w = identicalWeight(cp);
             try writer.writeBytes(&.{
-                @intCast(cp >> 16),
-                @intCast((cp >> 8) & 0xFF),
-                @intCast(cp & 0xFF),
+                @intCast(w >> 16),
+                @intCast((w >> 8) & 0xFF),
+                @intCast(w & 0xFF),
             });
         }
     }
@@ -738,14 +773,25 @@ fn sortKeyIntoFromNfd(allocator: Allocator, buf: []u8, options: Options, nfd_cps
 fn compareLevel(a: []const WeightedCe, b: []const WeightedCe, level: Level, options: Options) Order {
     const a_len = levelEffectiveLen(a, level, options);
     const b_len = levelEffectiveLen(b, level, options);
-    const backwards = level == .secondary and options.backwards_secondary;
+    if (level == .secondary and options.backwards_secondary) {
+        var ac = BackwardsCursor.init(a, a_len);
+        var bc = BackwardsCursor.init(b, b_len);
+        while (true) {
+            const aw = ac.next();
+            const bw = bc.next();
+            if (aw == null and bw == null) return .eq;
+            if (aw == null) return .lt;
+            if (bw == null) return .gt;
+            if (aw.? != bw.?) return std.math.order(aw.?, bw.?);
+        }
+    }
     var ai: usize = 0;
     var bi: usize = 0;
     var a_seen: usize = 0;
     var b_seen: usize = 0;
     while (true) {
-        const aw = nextLevelWeight(a, &ai, &a_seen, a_len, level, backwards);
-        const bw = nextLevelWeight(b, &bi, &b_seen, b_len, level, backwards);
+        const aw = nextLevelWeight(a, &ai, &a_seen, a_len, level);
+        const bw = nextLevelWeight(b, &bi, &b_seen, b_len, level);
         if (aw == null and bw == null) return .eq;
         if (aw == null) return .lt;
         if (bw == null) return .gt;
@@ -753,30 +799,77 @@ fn compareLevel(a: []const WeightedCe, b: []const WeightedCe, level: Level, opti
     }
 }
 
+/// Cursor over secondary weights in backwards order:
+/// segments separated by U+FFFE keep forward segment
+/// order, weights within a segment are read in reverse,
+/// and each separator's own weight follows its segment
+/// (UTS #10 steps S3.6-S3.9).
+const BackwardsCursor = struct {
+    ces: []const WeightedCe,
+    effective_len: usize,
+    seen: usize = 0,
+    seg_start: usize = 0,
+    seg_end: usize = 0,
+    pos: usize = 0,
+    sep_pending: bool = false,
+    done: bool = false,
+
+    fn init(ces: []const WeightedCe, effective_len: usize) BackwardsCursor {
+        var c = BackwardsCursor{ .ces = ces, .effective_len = effective_len };
+        c.seg_end = c.findSegEnd(0);
+        c.pos = c.seg_end;
+        c.sep_pending = c.seg_end < ces.len;
+        return c;
+    }
+
+    fn findSegEnd(self: *const BackwardsCursor, from: usize) usize {
+        var i = from;
+        while (i < self.ces.len) : (i += 1) {
+            if (self.ces[i].fffe) return i;
+        }
+        return self.ces.len;
+    }
+
+    fn next(self: *BackwardsCursor) ?u16 {
+        if (self.seen >= self.effective_len) return null;
+        while (!self.done) {
+            while (self.pos > self.seg_start) {
+                self.pos -= 1;
+                const w = self.ces[self.pos].secondary;
+                if (w != 0) {
+                    self.seen += 1;
+                    return w;
+                }
+            }
+            if (self.sep_pending) {
+                self.sep_pending = false;
+                const w = self.ces[self.seg_end].secondary;
+                self.seg_start = self.seg_end + 1;
+                self.seg_end = self.findSegEnd(self.seg_start);
+                self.pos = self.seg_end;
+                self.sep_pending = self.seg_end < self.ces.len;
+                if (w != 0) {
+                    self.seen += 1;
+                    return w;
+                }
+                continue;
+            }
+            self.done = true;
+        }
+        return null;
+    }
+};
+
 /// Next weight of `level` in `ces`, honoring the effective
-/// length and backwards traversal. `index` and `seen` are
-/// cursor state; in backwards mode `index` counts from the
-/// end.
+/// length. `index` and `seen` are cursor state.
 fn nextLevelWeight(
     ces: []const WeightedCe,
     index: *usize,
     seen: *usize,
     effective_len: usize,
     level: Level,
-    backwards: bool,
 ) ?u16 {
     if (seen.* >= effective_len) return null;
-    if (backwards) {
-        while (index.* < ces.len) {
-            const w = levelWeight(ces[ces.len - 1 - index.*], level);
-            index.* += 1;
-            if (w != 0) {
-                seen.* += 1;
-                return w;
-            }
-        }
-        return null;
-    }
     while (index.* < ces.len) {
         const w = levelWeight(ces[index.*], level);
         index.* += 1;
@@ -788,15 +881,26 @@ fn nextLevelWeight(
     return null;
 }
 
+/// The identical-level weight of a code point (S3.10):
+/// code point order, except that U+FFFE carries the
+/// minimal weight, below every code point (UTS #10
+/// Section 10.1.5). Other code points map to cp + 1 so
+/// that the minimal weight stays unique.
+fn identicalWeight(cp: u21) u32 {
+    return if (cp == 0xFFFE) 0 else @as(u32, cp) + 1;
+}
+
 /// Compare the identical levels: the NFD code point
-/// sequences compared code point by code point (S3.10).
+/// sequences compared by identical weight (S3.10).
 /// Code point order is required: UTF-16 code unit order
 /// inverts supplementary code points against BMP code
 /// points in E000..FFFF.
 fn compareIdentical(a: []const u21, b: []const u21) Order {
     const n = @min(a.len, b.len);
     for (a[0..n], b[0..n]) |x, y| {
-        if (x != y) return std.math.order(x, y);
+        const wx = identicalWeight(x);
+        const wy = identicalWeight(y);
+        if (wx != wy) return std.math.order(wx, wy);
     }
     return std.math.order(a.len, b.len);
 }
@@ -1008,7 +1112,7 @@ test "contractions and expansions" {
     // collates as a unit: "l·l" sorts after "l".
     try t.expectEqual(Order.gt, try compare(a, opts, "l\u{00B7}l", "l"));
     // Tibetan contractions: 0FB2 0F71 0F80 contracts to
-    // primary 0x37B2, the same weight as U+0F77 (whose
+    // primary 0x392F, the same weight as U+0F77 (whose
     // decomposition is compatibility-only, so NFD keeps
     // it). They tie through the quaternary level and
     // separate at the identical level.
@@ -1020,11 +1124,12 @@ test "contractions and expansions" {
     // across the intervening 0F71 (ccc 129 < 130, so the
     // 0F80 is unblocked); the skipped 0F71 is weighted
     // after the contraction. The key therefore starts with
-    // the contraction primary 0x37AE, not 0x37AA.
+    // the contraction primary 0x392B, not the standalone
+    // 0F71 primary.
     const dkey = try sortKeyAlloc(a, opts, "\u{0F71}\u{0F71}\u{0F80}");
     defer a.free(dkey);
-    try t.expectEqual(@as(u8, 0x37), dkey[0]);
-    try t.expectEqual(@as(u8, 0xAE), dkey[1]);
+    try t.expectEqual(@as(u8, 0x39), dkey[0]);
+    try t.expectEqual(@as(u8, 0x2B), dkey[1]);
     try t.expectEqual(Order.gt, try compare(a, opts, "\u{0F71}\u{0F71}\u{0F80}", "\u{0F71}\u{0F71}"));
     // Canonical equivalence: 0F71 0F80 0F71 reorders to the
     // same NFD sequence.
