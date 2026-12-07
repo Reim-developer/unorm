@@ -366,6 +366,20 @@ pub fn normalizeInto(
     out: []u8,
     policy: InvalidUtf8Policy,
 ) (Error || error{NoSpaceLeft})!usize {
+    // The streaming normalizer takes its policy at compile time;
+    // dispatch on the runtime policy value.
+    return switch (policy) {
+        .strict => normalizeIntoImpl(form, input, out, .strict),
+        .replace => normalizeIntoImpl(form, input, out, .replace),
+    };
+}
+
+fn normalizeIntoImpl(
+    comptime form: Form,
+    input: []const u8,
+    out: []u8,
+    comptime policy: InvalidUtf8Policy,
+) (Error || error{NoSpaceLeft})!usize {
     var norm = Normalizer(form, .{ .invalid_utf8 = policy }).init();
     var written: usize = 0;
     var consumed: usize = 0;
