@@ -193,7 +193,7 @@ test "punycode RFC 3492 samples" {
         .{ .unicode = &.{ 'b', 0x00FC, 'c', 'h', 'e', 'r' }, .puny = "bcher-kva" },
         .{ .unicode = &.{ 0x65E5, 0x672C, 0x8A9E }, .puny = "wgv71a119e" },
         .{ .unicode = &.{ 'M', 0x00FC, 'n', 'c', 'h', 'e', 'n' }, .puny = "Mnchen-3ya" },
-        .{ .unicode = &.{ 0x00E4 }, .puny = "4ca" },
+        .{ .unicode = &.{0x00E4}, .puny = "4ca" },
         .{ .unicode = &.{}, .puny = "" },
         .{ .unicode = &.{ 'a', 'b', 'c' }, .puny = "abc-" },
     };

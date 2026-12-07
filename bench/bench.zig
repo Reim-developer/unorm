@@ -242,31 +242,43 @@ fn opIdnaToUnicode(allocator: std.mem.Allocator, input: []const u8) usize {
 }
 
 const ascii_domains = [_][]const u8{
-    "example.com",               "www.example.org",
-    "mail-server.example.net",   "a.b.c.d.example.com",
-    "shop.example.co.uk",        "api-v2.example.io",
+    "example.com",                "www.example.org",
+    "mail-server.example.net",    "a.b.c.d.example.com",
+    "shop.example.co.uk",         "api-v2.example.io",
     "static-content.example.net", "user-name.example.com",
 };
 
 const european_domains = [_][]const u8{
-    "bücher.example",   "faß.example",
-    "münchen.example",  "παράδειγμα.example",
-    "пример.example",   "café.example",
-    "señor.example",    "łódź.example",
-    "zürich.example",   "são-paulo.example",
+    "bücher.example",
+    "faß.example",
+    "münchen.example",
+    "παράδειγμα.example",
+    "пример.example",
+    "café.example",
+    "señor.example",
+    "łódź.example",
+    "zürich.example",
+    "são-paulo.example",
 };
 
 const cjk_domains = [_][]const u8{
-    "日本語.example", "中文.example",
-    "한국어.example", "東京.example",
-    "北京.example",   "서울.example",
-    "カタカナ.example", "ひらがな.example",
+    "日本語.example",
+    "中文.example",
+    "한국어.example",
+    "東京.example",
+    "北京.example",
+    "서울.example",
+    "カタカナ.example",
+    "ひらがな.example",
 };
 
 const bidi_domains = [_][]const u8{
-    "مثال.example",  "דוגמה.example",
-    "اختبار.example", "מבחן.example",
-    "موقع.example",  "אתר.example",
+    "مثال.example",
+    "דוגמה.example",
+    "اختبار.example",
+    "מבחן.example",
+    "موقع.example",
+    "אתר.example",
 };
 
 fn buildDomainCorpus(allocator: std.mem.Allocator, domains: []const []const u8) ![]u8 {

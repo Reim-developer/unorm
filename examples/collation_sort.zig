@@ -23,11 +23,26 @@ const std = @import("std");
 const unorm = @import("unorm");
 
 const names = [_][]const u8{
-    "Zürich",    "zurich",  "Ångström", "angstrom",
-    "Æsop",      "aesop",   "résumé",   "resume",
-    "de luge",   "de-luge", "deluge",   "DeLuge",
-    "北京",       "東京",     "Москва",    "Αθήνα",
-    "apple",     "Apple",   "APPLE",    "banana",
+    "Zürich",
+    "zurich",
+    "Ångström",
+    "angstrom",
+    "Æsop",
+    "aesop",
+    "résumé",
+    "resume",
+    "de luge",
+    "de-luge",
+    "deluge",
+    "DeLuge",
+    "北京",
+    "東京",
+    "Москва",
+    "Αθήνα",
+    "apple",
+    "Apple",
+    "APPLE",
+    "banana",
 };
 
 const Keyed = struct {
