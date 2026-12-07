@@ -1,6 +1,8 @@
 //! Official Unicode conformance suites (Unicode 16.0.0):
-//! NormalizationTest.txt, WordBreakTest.txt, SentenceBreakTest.txt.
-//! Every case must pass.
+//! NormalizationTest.txt, WordBreakTest.txt,
+//! SentenceBreakTest.txt, LineBreakTest.txt,
+//! CollationTest_NON_IGNORABLE.txt, CollationTest_SHIFTED.txt,
+//! IdnaTestV2.txt. Every case must pass.
 
 const std = @import("std");
 const unorm = @import("unorm");
@@ -10,6 +12,9 @@ const normalization_test = @embedFile("NormalizationTest.txt");
 const word_break_test = @embedFile("WordBreakTest.txt");
 const sentence_break_test = @embedFile("SentenceBreakTest.txt");
 const line_break_test = @embedFile("LineBreakTest.txt");
+const collation_test_non_ignorable = @embedFile("CollationTest_NON_IGNORABLE.txt");
+const collation_test_shifted = @embedFile("CollationTest_SHIFTED.txt");
+const idna_test = @embedFile("IdnaTestV2.txt");
 
 fn parseCpList(allocator: std.mem.Allocator, s: []const u8, out: *std.ArrayList(u8)) !void {
     var it = std.mem.splitScalar(u8, std.mem.trim(u8, s, " \t"), ' ');
@@ -232,4 +237,155 @@ test "LineBreakTest.txt conformance" {
     const n = try runBreakTest(.line, line_break_test);
     std.debug.print("LineBreakTest: {d} cases, all passed\n", .{n});
     try testing.expect(n > 16000);
+}
+
+// ---------------------------------------------------------------------
+// CollationTest (UTS #10): each line must order greater than
+// or equal to the previous line at identical strength. The
+// bracketed sort key in each line comment is also checked
+// level by level.
+// ---------------------------------------------------------------------
+
+fn parseCpSequence(s: []const u8, out: *std.ArrayList(u21)) !void {
+    var it = std.mem.splitScalar(u8, std.mem.trim(u8, s, " \t"), ' ');
+    while (it.next()) |tok| {
+        if (tok.len == 0) continue;
+        try out.append(testing.allocator, try std.fmt.parseInt(u21, tok, 16));
+    }
+}
+
+/// Parse the bracketed sort key of a CollationTest comment
+/// into per-level weight lists. Returns the level count.
+fn parseBracketLevels(comment: []const u8, levels: *[4]std.ArrayList(u16)) !usize {
+    // The sort key bracket ends the line; character names
+    // earlier in the comment may contain '[' (U+005B).
+    const open = std.mem.lastIndexOfScalar(u8, comment, '[') orelse return 0;
+    const close = std.mem.indexOfScalar(u8, comment[open..], ']') orelse return 0;
+    const inner = comment[open + 1 .. open + close];
+    var segs = std.mem.splitScalar(u8, inner, '|');
+    var count: usize = 0;
+    while (segs.next()) |seg| {
+        const trimmed = std.mem.trim(u8, seg, " \t");
+        if (count >= 4) break;
+        // The segment after the final bar is empty and does
+        // not start a level.
+        if (trimmed.len == 0 and segs.peek() == null) break;
+        var toks = std.mem.splitScalar(u8, trimmed, ' ');
+        while (toks.next()) |tok| {
+            if (tok.len == 0) continue;
+            try levels[count].append(testing.allocator, try std.fmt.parseInt(u16, tok, 16));
+        }
+        count += 1;
+    }
+    return count;
+}
+
+/// Split a sort key into level weight lists (the identical
+/// level, when present, is the fifth list and is not
+/// returned).
+fn keyLevels(key: []const u8, levels: *[4]std.ArrayList(u16)) !usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i + 2 <= key.len) : (i += 2) {
+        const w = std.mem.readInt(u16, key[i..][0..2], .big);
+        if (w == 0) {
+            count += 1;
+            if (count >= 4) return 4;
+            continue;
+        }
+        try levels[count].append(testing.allocator, w);
+    }
+    return count + 1;
+}
+
+fn runCollationTest(data: []const u8, alternate: unorm.CollationAlternate) !usize {
+    const options = unorm.CollationOptions{ .strength = .identical, .alternate = alternate };
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    var case_count: usize = 0;
+    var comparisons: usize = 0;
+    var mismatches: usize = 0;
+    var prev: std.ArrayList(u21) = .empty;
+    defer prev.deinit(testing.allocator);
+    var cur: std.ArrayList(u21) = .empty;
+    defer cur.deinit(testing.allocator);
+    var have_prev = false;
+    var expected_levels: [4]std.ArrayList(u16) = .{ .empty, .empty, .empty, .empty };
+    defer for (&expected_levels) |*l| l.deinit(testing.allocator);
+    var got_levels: [4]std.ArrayList(u16) = .{ .empty, .empty, .empty, .empty };
+    defer for (&got_levels) |*l| l.deinit(testing.allocator);
+
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const semi = std.mem.indexOfScalar(u8, line, ';') orelse continue;
+        cur.clearRetainingCapacity();
+        try parseCpSequence(line[0..semi], &cur);
+        case_count += 1;
+
+        // Ordering against the previous line.
+        if (have_prev) {
+            comparisons += 1;
+            const order = try unorm.collateCompareCodePoints(testing.allocator, options, prev.items, cur.items);
+            if (order == .gt) {
+                mismatches += 1;
+                if (mismatches <= 20) {
+                    std.debug.print("collation order mismatch ({s}) case {d}: prev {any} > cur {any}\n  line: {s}\n", .{
+                        @tagName(alternate), case_count, prev.items, cur.items, line,
+                    });
+                }
+            }
+        }
+
+        // Bracketed sort key levels.
+        const comment = if (std.mem.indexOfScalar(u8, line, '#')) |i| line[i..] else "";
+        for (&expected_levels) |*l| l.clearRetainingCapacity();
+        for (&got_levels) |*l| l.clearRetainingCapacity();
+        const expected_count = try parseBracketLevels(comment, &expected_levels);
+        if (expected_count > 0) {
+            const key = try unorm.sortKeyCodePointsAlloc(testing.allocator, options, cur.items);
+            defer testing.allocator.free(key);
+            _ = try keyLevels(key, &got_levels);
+            var levels_match = true;
+            for (0..expected_count) |li| {
+                if (!std.mem.eql(u16, expected_levels[li].items, got_levels[li].items)) {
+                    levels_match = false;
+                    break;
+                }
+            }
+            if (!levels_match) {
+                mismatches += 1;
+                if (mismatches <= 20) {
+                    std.debug.print("collation key mismatch ({s}) case {d}: cps {any}\n  line: {s}\n", .{
+                        @tagName(alternate), case_count, cur.items, line,
+                    });
+                    for (0..expected_count) |li| {
+                        std.debug.print("  level {d} expected {any}\n  level {d} got      {any}\n", .{
+                            li + 1, expected_levels[li].items, li + 1, got_levels[li].items,
+                        });
+                    }
+                }
+            }
+        }
+
+        std.mem.swap(std.ArrayList(u21), &prev, &cur);
+        have_prev = true;
+    }
+    if (mismatches > 0) {
+        std.debug.print("collation mismatches ({s}): {d} of {d} cases\n", .{ @tagName(alternate), mismatches, case_count });
+        return error.CollationMismatch;
+    }
+    std.debug.print("CollationTest ({s}): {d} cases, {d} comparisons, all passed\n", .{
+        @tagName(alternate), case_count, comparisons,
+    });
+    return case_count;
+}
+
+test "CollationTest_NON_IGNORABLE.txt conformance" {
+    const n = try runCollationTest(collation_test_non_ignorable, .non_ignorable);
+    try testing.expect(n > 200000);
+}
+
+test "CollationTest_SHIFTED.txt conformance" {
+    const n = try runCollationTest(collation_test_shifted, .shifted);
+    try testing.expect(n > 200000);
 }

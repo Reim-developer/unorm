@@ -12,9 +12,12 @@
 //!
 //! Sort keys are sequences of 16-bit weights in big-endian
 //! byte order, with the 0x0000 level separator of S3.2.
-//! The identical level appends the NFD string as UTF-16
-//! code units (S3.10); for scalar strings this orders
-//! identically to code point order.
+//! The identical level appends the NFD code points
+//! (S3.10), each in three-byte big-endian form, so that
+//! byte order equals code point order. (UTF-16 code unit
+//! order would place supplementary code points, whose
+//! lead surrogates span D800..DBFF, before BMP code
+//! points in E000..FFFF, inverting the reference order.)
 //!
 //! `compare` does not materialize sort keys: it generates
 //! the weighted collation elements of both inputs once and
@@ -77,7 +80,10 @@ pub const CaseFirst = enum {
 /// Collation options.
 pub const Options = struct {
     /// Deepest participating level. The UCA default is
-    /// tertiary.
+    /// tertiary. Quaternary strength with the
+    /// non-ignorable or blanked alternate adds no weights
+    /// beyond tertiary strength (those alternates define
+    /// no quaternary level).
     strength: Strength = .tertiary,
     /// Variable weighting. The UCA default is shifted.
     alternate: Alternate = .shifted,
@@ -199,7 +205,8 @@ const Weighter = struct {
         var wq: u16 = 0;
         switch (self.options.alternate) {
             .non_ignorable => {
-                wq = if (p != 0) 0xFFFF else 0;
+                // No quaternary level: variable elements are
+                // used as they are at levels 1-3.
             },
             .shifted, .shift_trimmed => {
                 if (p == 0 and s == 0 and t == 0) {
@@ -219,7 +226,11 @@ const Weighter = struct {
                         wq = 0xFFFF;
                     }
                 } else {
-                    wq = 0xFFFF;
+                    // A primary-only element (secondary and
+                    // tertiary both zero, as in the second
+                    // element of an implicit weight pair)
+                    // contributes no quaternary weight.
+                    if (t != 0) wq = 0xFFFF;
                     self.flag = false;
                 }
             },
@@ -523,18 +534,6 @@ fn writeLevel(writer: anytype, ces: []const WeightedCe, level: Level, options: O
     }
 }
 
-/// The UTF-16 code units of `cp` (one or two units).
-fn utf16Units(cp: u21, buf: *[2]u16) []const u16 {
-    if (cp < 0x10000) {
-        buf[0] = @intCast(cp);
-        return buf[0..1];
-    }
-    const v = cp - 0x10000;
-    buf[0] = @intCast(0xD800 + (v >> 10));
-    buf[1] = @intCast(0xDC00 + (v & 0x3FF));
-    return buf[0..2];
-}
-
 /// Write a full sort key through `writer`.
 fn writeKey(writer: anytype, options: Options, ces: []const WeightedCe, nfd_cps: []const u21) !void {
     var level_buf: [5]Level = undefined;
@@ -546,8 +545,11 @@ fn writeKey(writer: anytype, options: Options, ces: []const WeightedCe, nfd_cps:
     if (options.strength == .identical) {
         try writer.writeWeight(0);
         for (nfd_cps) |cp| {
-            var buf: [2]u16 = undefined;
-            for (utf16Units(cp, &buf)) |unit| try writer.writeWeight(unit);
+            try writer.writeBytes(&.{
+                @intCast(cp >> 16),
+                @intCast((cp >> 8) & 0xFF),
+                @intCast(cp & 0xFF),
+            });
         }
     }
 }
@@ -556,6 +558,9 @@ const CountingWriter = struct {
     len: usize = 0,
     pub fn writeWeight(self: *CountingWriter, _: u16) error{}!void {
         self.len += 2;
+    }
+    pub fn writeBytes(self: *CountingWriter, bytes: []const u8) error{}!void {
+        self.len += bytes.len;
     }
 };
 
@@ -567,6 +572,11 @@ const FixedWriter = struct {
         std.mem.writeInt(u16, self.buf[self.pos..][0..2], w, .big);
         self.pos += 2;
     }
+    pub fn writeBytes(self: *FixedWriter, bytes: []const u8) Error!void {
+        if (self.pos + bytes.len > self.buf.len) return error.NoSpaceLeft;
+        @memcpy(self.buf[self.pos..][0..bytes.len], bytes);
+        self.pos += bytes.len;
+    }
 };
 
 const AllocWriter = struct {
@@ -576,6 +586,9 @@ const AllocWriter = struct {
         var bytes: [2]u8 = undefined;
         std.mem.writeInt(u16, &bytes, w, .big);
         try self.list.appendSlice(self.allocator, &bytes);
+    }
+    pub fn writeBytes(self: *AllocWriter, bytes: []const u8) Allocator.Error!void {
+        try self.list.appendSlice(self.allocator, bytes);
     }
 };
 
@@ -654,40 +667,17 @@ fn nextLevelWeight(
     return null;
 }
 
-/// Compare the identical levels: UTF-16 code unit
-/// sequences of the NFD code points.
+/// Compare the identical levels: the NFD code point
+/// sequences compared code point by code point (S3.10).
+/// Code point order is required: UTF-16 code unit order
+/// inverts supplementary code points against BMP code
+/// points in E000..FFFF.
 fn compareIdentical(a: []const u21, b: []const u21) Order {
-    var ai: usize = 0;
-    var bi: usize = 0;
-    var a_buf: [2]u16 = undefined;
-    var b_buf: [2]u16 = undefined;
-    var a_units: []const u16 = &.{};
-    var b_units: []const u16 = &.{};
-    var a_ui: usize = 0;
-    var b_ui: usize = 0;
-    while (true) {
-        if (a_ui >= a_units.len) {
-            if (ai >= a.len) {
-                // a exhausted: lt unless b is exhausted too.
-                if (b_ui >= b_units.len and bi >= b.len) return .eq;
-                return .lt;
-            }
-            a_units = utf16Units(a[ai], &a_buf);
-            ai += 1;
-            a_ui = 0;
-        }
-        if (b_ui >= b_units.len) {
-            if (bi >= b.len) return .gt;
-            b_units = utf16Units(b[bi], &b_buf);
-            bi += 1;
-            b_ui = 0;
-        }
-        const aw = a_units[a_ui];
-        const bw = b_units[b_ui];
-        a_ui += 1;
-        b_ui += 1;
-        if (aw != bw) return std.math.order(aw, bw);
+    const n = @min(a.len, b.len);
+    for (a[0..n], b[0..n]) |x, y| {
+        if (x != y) return std.math.order(x, y);
     }
+    return std.math.order(a.len, b.len);
 }
 
 fn compareFromNfd(allocator: Allocator, options: Options, a_nfd: []const u21, b_nfd: []const u21) Allocator.Error!Order {

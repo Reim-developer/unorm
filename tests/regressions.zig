@@ -8,4 +8,6 @@ test {
     _ = @import("regressions/003_WordLookaheadIllFormedMasking.zig");
     _ = @import("regressions/004_NormalizeIntoRuntimePolicy.zig");
     _ = @import("regressions/005_SpanBeforeIllFormedAfterNewline.zig");
+    _ = @import("regressions/006_IdenticalLevelCodePointOrder.zig");
+    _ = @import("regressions/007_ShiftedPrimaryOnlyQuaternary.zig");
 }
