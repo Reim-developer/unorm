@@ -158,7 +158,6 @@ The generic reuse in 0.2.0 (segmentation shell, mapping
 engine, two-stage tables, compile-time form pipeline)
 was measured against 0.1.0 by wall time of a
 clean-cache `zig build test`: 110.7 s for 0.1.0 and
-115.7 s with the generic structure, on the machine
-above. Test execution dominates both figures; the
+113.6 s for the 0.2.0 tree, on the machine above. Test execution dominates both figures; the
 compile-time cost of the generic structure is within
 the noise of the test run.
