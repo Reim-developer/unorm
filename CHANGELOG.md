@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.2.0 — 2026-12-07
+
+- Line breaking (UAX #14): `LineBreakIterator` yields spans
+  ending at line-break opportunities, with default
+  (non-tailored) behavior including the LB1
+  class-resolution rules, LB25 numeric contexts, and the
+  LB30a/LB30b regional-indicator and emoji rules.
+  Conformance: LineBreakTest.txt (16,672 cases) passes in
+  full. Line breaking is included with `-Dsegmentation`.
+- Case mapping: `toUpperAlloc`, `toLowerAlloc`, and
+  `toTitleAlloc` (full mappings; lowercase applies the
+  Final_Sigma rule; titlecase titlecases the first cased
+  code point of each word and lowercases the rest),
+  per-code-point full and simple mappings (`upperCp`,
+  `lowerCp`, `titleCp`, `upperSimpleCp`, `lowerSimpleCp`,
+  `titleSimpleCp`), and the streaming `CaseMapper`.
+  Language-specific conditional mappings (Lithuanian,
+  Turkish, Azerbaijani) are out of scope. New build
+  option `-Dcase-mapping` (default true).
+- Writer adapter: `Normalizer.writer` exposes the
+  streaming normalizer as a `std.Io.Writer`; `finish`
+  ends the stream, and `writer_error` reports the
+  normalization error behind a `WriteFailed`.
+- Runtime form dispatch: `normalizeAllocRuntime`,
+  `normalizeIntoRuntime`, and `isNormalizedRuntime`
+  accept a runtime-selected form. Under `-Dnfkc=false` a
+  compatibility form returns `error.FormDisabled` (or
+  `false` from `isNormalizedRuntime`).
+- `normalizeInto` normalizes into a caller-supplied buffer
+  and returns `error.NoSpaceLeft` when it is too small.
+- Source layout regrouped by subsystem (`src/normalize/`,
+  `src/fold/`, `src/segment/`, `src/tables/`); no behavior
+  change.
+- Performance: ASCII fast paths for normalization,
+  normalizedness checks, segmentation, and case
+  folding/mapping, plus a materializing exact
+  normalizedness check. Measured results and method are
+  in docs/performance.md (`zig build bench`).
+- Fixed: `normalizeInto` with a runtime ill-formed-input
+  policy did not compile (regression 004). Segmentation
+  spans adjacent to a newline could be masked by eager
+  lookahead decoding (regression 005).
+- Examples: `line_wrap` (wrapping at line-break
+  opportunities) and `case_mapping`.
+- Differential corpus extended to case mapping (20,000
+  cases, nine columns).
+
 ## 0.1.0 — 2026-12-07
 
 Initial release.

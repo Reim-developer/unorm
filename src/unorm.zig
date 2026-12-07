@@ -45,6 +45,9 @@ pub const InvalidUtf8Policy = utf8_mod.InvalidUtf8Policy;
 /// Errors reported by normalization operations.
 pub const NormalizeError = normalize_mod.Error;
 
+/// Errors reported by case folding and case mapping.
+pub const MappingError = case_mapping_mod.Error;
+
 /// Normalize `input` to `form`, allocating the result with
 /// `allocator`. The caller owns the returned slice.
 pub const normalizeAlloc = normalize_mod.normalizeAlloc;
@@ -131,6 +134,18 @@ pub const CaseMapperOptions = case_mapping_mod.CaseMapperOptions;
 
 /// Streaming case mapper for one mapping kind.
 pub const CaseMapper = case_mapping_mod.CaseMapper;
+
+/// Maximum length of a full uppercase mapping.
+pub const max_upper_len = case_mapping_mod.max_upper_len;
+
+/// Maximum length of a full lowercase mapping.
+pub const max_lower_len = case_mapping_mod.max_lower_len;
+
+/// Maximum length of a full titlecase mapping.
+pub const max_title_len = case_mapping_mod.max_title_len;
+
+/// Maximum length of a full case folding.
+pub const max_fold_len = casefold_mod.max_fold_len;
 
 /// A byte span of segmented input.
 pub const Span = segment_shell.Span;
