@@ -1,0 +1,9 @@
+//! Regression tests, one file per fixed bug under
+//! tests/regressions/. Each file's header names the bug, the
+//! failing behavior, and the fix.
+
+test {
+    _ = @import("regressions/001_IsNormalizedDecomposedStarterComposition.zig");
+    _ = @import("regressions/002_StreamingDecomposedFormComposition.zig");
+    _ = @import("regressions/003_WordLookaheadIllFormedMasking.zig");
+}
