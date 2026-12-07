@@ -261,8 +261,7 @@ const LineRules = struct {
             const next = try nextUnitClass(input, curr);
             if (next == null) return false;
             switch (next.?) {
-                .sp, .gl, .wj, .cl, .qu, .cp, .ex, .is, .sy,
-                .bk, .cr, .lf, .nl, .zw => return false,
+                .sp, .gl, .wj, .cl, .qu, .cp, .ex, .is, .sy, .bk, .cr, .lf, .nl, .zw => return false,
                 else => {},
             }
         }
@@ -375,8 +374,7 @@ const LineRules = struct {
             const next = try nextUnitClass(input, curr);
             if (next == null) return false;
             switch (next.?) {
-                .sp, .gl, .wj, .cl, .qu, .cp, .ex, .is, .sy,
-                .bk, .cr, .lf, .nl, .zw => return false,
+                .sp, .gl, .wj, .cl, .qu, .cp, .ex, .is, .sy, .bk, .cr, .lf, .nl, .zw => return false,
                 else => {},
             }
         }

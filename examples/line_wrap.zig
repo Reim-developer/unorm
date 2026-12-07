@@ -41,10 +41,10 @@ pub fn main(init: std.process.Init) !void {
         40;
     const text = args.next() orelse
         "Unicode line breaking (UAX #14) finds the positions " ++
-        "where a line may be split without violating the " ++
-        "rules for spaces, punctuation, numbers, and emoji " ++
-        "sequences. A greedy wrapper packs the resulting " ++
-        "spans into lines of bounded width.";
+            "where a line may be split without violating the " ++
+            "rules for spaces, punctuation, numbers, and emoji " ++
+            "sequences. A greedy wrapper packs the resulting " ++
+            "spans into lines of bounded width.";
 
     var out_buffer: [1024]u8 = undefined;
     var out = std.Io.File.stdout().writer(init.io, &out_buffer);

@@ -113,8 +113,7 @@ const WordRules = struct {
 
         // The previous significant code point is the
         // preceding code point itself unless it is ignored.
-        const p = if (!wbIgnored(prev_raw.class)) prev_raw else
-            (try WordScanner.prevSignificant(input, pos)) orelse return true;
+        const p = if (!wbIgnored(prev_raw.class)) prev_raw else (try WordScanner.prevSignificant(input, pos)) orelse return true;
         // p2 (the significant code point before p) is computed
         // only by the rules that need it.
         var p2_cache: ?WbInfo = null;

@@ -83,8 +83,7 @@ const SentenceRules = struct {
         // SB5 (replacement): no break before Extend/Format.
         if (sbIgnored(curr.class)) return false;
 
-        const p = if (!sbIgnored(prev_raw.class)) prev_raw else
-            (try SentenceScanner.prevSignificant(input, pos)) orelse return true;
+        const p = if (!sbIgnored(prev_raw.class)) prev_raw else (try SentenceScanner.prevSignificant(input, pos)) orelse return true;
         const cc = curr.class;
         // The Close/Sp lookbacks (SB8-SB10) can only fire
         // when the significant code point before the run is
@@ -104,20 +103,20 @@ const SentenceRules = struct {
         // ParaSep | SATerm))* Lower.
         if (term_lookback) {
             if (try scanBackCloseSp(input, pos)) |before| {
-            if (before.class == .aterm) {
-                var j = pos;
-                while (j < input.len) {
-                    const fwd = try SentenceRules.infoAt(input, j);
-                    if (sbIgnored(fwd.class)) {
+                if (before.class == .aterm) {
+                    var j = pos;
+                    while (j < input.len) {
+                        const fwd = try SentenceRules.infoAt(input, j);
+                        if (sbIgnored(fwd.class)) {
+                            j = fwd.info.end;
+                            continue;
+                        }
+                        if (fwd.class == .lower) return false;
+                        if (fwd.class == .oletter or fwd.class == .upper or
+                            sbParaSep(fwd.class) or sbSaTerm(fwd.class)) break;
                         j = fwd.info.end;
-                        continue;
                     }
-                    if (fwd.class == .lower) return false;
-                    if (fwd.class == .oletter or fwd.class == .upper or
-                        sbParaSep(fwd.class) or sbSaTerm(fwd.class)) break;
-                    j = fwd.info.end;
                 }
-            }
             }
         }
         // SB8a: SATerm Close* Sp* × (SContinue | SATerm).
