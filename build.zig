@@ -126,6 +126,8 @@ pub fn build(b: *std.Build) void {
         "word_count",
         "line_wrap",
         "case_mapping",
+        "collation_sort",
+        "idna_convert",
     };
     for (example_names) |name| {
         const exe = b.addExecutable(.{
