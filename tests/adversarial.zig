@@ -1,6 +1,8 @@
 //! Adversarial inputs: ill-formed UTF-8, combining-mark floods,
 //! Hangul edge cases, empty and large inputs. No input may panic;
-//! ill-formed input follows the documented policy.
+//! ill-formed input follows the documented policy. Collation and
+//! IDNA hostile inputs (Punycode bombs, bidi and CONTEXTJ edges,
+//! overlong labels) are covered at the end of this file.
 
 const std = @import("std");
 const unorm = @import("unorm");
@@ -346,4 +348,292 @@ fn encodeCp(cp: u21, buf: *[4]u8) u3 {
     buf[2] = @intCast(0x80 | ((cp >> 6) & 0x3F));
     buf[3] = @intCast(0x80 | (cp & 0x3F));
     return 4;
+}
+
+// ---------------------------------------------------------------------
+// Collation adversarial inputs
+// ---------------------------------------------------------------------
+
+test "collation of ill-formed UTF-8 under both policies" {
+    const a = testing.allocator;
+    const strict = unorm.CollationOptions{ .invalid_utf8 = .strict };
+    try testing.expectError(error.InvalidUtf8, unorm.sortKeyAlloc(a, strict, "a\xFFb"));
+    try testing.expectError(error.InvalidUtf8, unorm.collateCompare(a, strict, "\xC3", "a"));
+    // Replacement: ill-formed subsequences are weighted as
+    // U+FFFD per maximal subpart (UTS #10 Section 10.1.1).
+    const replace = unorm.CollationOptions{ .invalid_utf8 = .replace };
+    const key_bad = try unorm.sortKeyAlloc(a, replace, "a\xFFb");
+    defer a.free(key_bad);
+    const key_fffd = try unorm.sortKeyAlloc(a, replace, "a\u{FFFD}b");
+    defer a.free(key_fffd);
+    try testing.expectEqualSlices(u8, key_fffd, key_bad);
+    // Truncated sequence at end of input.
+    const key_trunc = try unorm.sortKeyAlloc(a, replace, "a\xE2\x82");
+    defer a.free(key_trunc);
+    const key_trunc_ref = try unorm.sortKeyAlloc(a, replace, "a\u{FFFD}");
+    defer a.free(key_trunc_ref);
+    try testing.expectEqualSlices(u8, key_trunc_ref, key_trunc);
+}
+
+test "collation under a combining-mark flood" {
+    const a = testing.allocator;
+    // 100,000 combining marks after one starter: CE
+    // generation and key writing stay linear and correct.
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(a);
+    try input.append(a, 'a');
+    for (0..100_000) |_| try input.appendSlice(a, "\u{0301}");
+    const opts = unorm.CollationOptions{ .strength = .identical, .alternate = .shifted };
+    const key = try unorm.sortKeyAlloc(a, opts, input.items);
+    defer a.free(key);
+    // Each mark contributes one weight at levels 2, 3,
+    // and 4 and three identical-level bytes; the key is
+    // bounded by a small multiple of the input size.
+    try testing.expect(key.len < input.items.len * 6);
+    try testing.expectEqual(
+        std.math.Order.eq,
+        try unorm.collateCompare(a, opts, input.items, input.items),
+    );
+    // A flood of marks with descending ccc reorders in NFD;
+    // the key equals the key of the reordered form.
+    var descending: std.ArrayList(u8) = .empty;
+    defer descending.deinit(a);
+    try descending.append(a, 'a');
+    for (0..10_000) |_| try descending.appendSlice(a, "\u{0315}\u{0300}");
+    var ascending: std.ArrayList(u8) = .empty;
+    defer ascending.deinit(a);
+    try ascending.append(a, 'a');
+    for (0..10_000) |_| try ascending.appendSlice(a, "\u{0300}");
+    for (0..10_000) |_| try ascending.appendSlice(a, "\u{0315}");
+    try testing.expectEqual(
+        std.math.Order.eq,
+        try unorm.collateCompare(a, opts, descending.items, ascending.items),
+    );
+}
+
+test "collation of empty and 1 MiB inputs" {
+    const a = testing.allocator;
+    const opts = unorm.CollationOptions{ .strength = .identical };
+    const empty_key = try unorm.sortKeyAlloc(a, opts, "");
+    defer a.free(empty_key);
+    // Empty input: level separators only.
+    for (empty_key) |b| try testing.expectEqual(@as(u8, 0), b);
+    try testing.expectEqual(std.math.Order.lt, try unorm.collateCompare(a, opts, "", "a"));
+    try testing.expectEqual(std.math.Order.eq, try unorm.collateCompare(a, opts, "", ""));
+    // Marks-only input has an empty primary level and
+    // sorts before any primary-bearing string.
+    try testing.expectEqual(std.math.Order.lt, try unorm.collateCompare(a, opts, "\u{0301}\u{0300}", "a"));
+
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(a);
+    while (big.items.len < 1024 * 1024) try big.appendSlice(a, "The quick brown fox 0123456789. ");
+    const key = try unorm.sortKeyAlloc(a, opts, big.items);
+    defer a.free(key);
+    try testing.expectEqual(std.math.Order.eq, try unorm.collateCompare(a, opts, big.items, big.items));
+    // A prefix sorts before its extension.
+    try testing.expectEqual(std.math.Order.lt, try unorm.collateCompare(a, opts, big.items[0 .. big.items.len - 1], big.items));
+}
+
+test "collation code point entry points reject out-of-range input" {
+    const a = testing.allocator;
+    try testing.expectError(
+        error.InvalidCodePoint,
+        unorm.sortKeyCodePointsAlloc(a, .{}, &.{ 0x61, 0x110000 }),
+    );
+    // Surrogates are weighted as unassigned code points:
+    // U+D800 sorts before U+E000 by implicit weight.
+    try testing.expectEqual(
+        std.math.Order.lt,
+        try unorm.collateCompareCodePoints(a, .{ .strength = .identical }, &.{0xD800}, &.{0xE000}),
+    );
+    // sortKeyInto reports NoSpaceLeft and writes nothing
+    // beyond the buffer.
+    var tiny: [4]u8 = undefined;
+    try testing.expectError(error.NoSpaceLeft, unorm.sortKeyInto(a, &tiny, .{}, "hello"));
+    var exact: [256]u8 = undefined;
+    const written = try unorm.sortKeyInto(a, &exact, .{}, "hello");
+    const alloc_key = try unorm.sortKeyAlloc(a, .{}, "hello");
+    defer a.free(alloc_key);
+    try testing.expectEqualSlices(u8, alloc_key, written);
+}
+
+// ---------------------------------------------------------------------
+// IDNA adversarial inputs
+// ---------------------------------------------------------------------
+
+test "IDNA overlong labels and domains fail closed" {
+    const a = testing.allocator;
+    // 10,000-character label.
+    var long_label: std.ArrayList(u8) = .empty;
+    defer long_label.deinit(a);
+    try long_label.appendNTimes(a, 'a', 10_000);
+    try testing.expectError(error.LabelTooLong, unorm.toAsciiAlloc(a, .{}, long_label.items));
+    const detailed = try unorm.toAsciiDetailedAlloc(a, .{}, long_label.items);
+    defer a.free(detailed.text);
+    try testing.expect(detailed.violations.label_length);
+    try testing.expect(detailed.violations.domain_length);
+    // A label that fits in Unicode form but not after
+    // Punycode encoding: 57 U-label chars -> 67 A-label
+    // octets.
+    var wide: std.ArrayList(u8) = .empty;
+    defer wide.deinit(a);
+    try wide.appendSlice(a, "1234567890");
+    for (0..47) |_| try wide.appendSlice(a, "\u{00E4}");
+    const wide_result = try unorm.toAsciiDetailedAlloc(a, .{}, wide.items);
+    defer a.free(wide_result.text);
+    try testing.expect(wide_result.violations.label_length);
+    try testing.expect(!wide_result.violations.domain_length);
+    // 1 MiB of well-formed labels: the domain length
+    // limit fires.
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(a);
+    while (many.items.len < 1024 * 1024) try many.appendSlice(a, "abc.");
+    try many.appendSlice(a, "abc");
+    try testing.expectError(error.DomainTooLong, unorm.toAsciiAlloc(a, .{}, many.items));
+}
+
+test "IDNA embedded controls and NUL" {
+    const a = testing.allocator;
+    // U+0000 is valid in the mapping table; the STD3
+    // rules reject it, and the strict conversion reports
+    // the STD3 class.
+    try testing.expectError(
+        error.Std3Violation,
+        unorm.toAsciiAlloc(a, .{ .use_std3_ascii_rules = true }, "a\x00b.example"),
+    );
+    const detailed = try unorm.toAsciiDetailedAlloc(a, .{ .use_std3_ascii_rules = true }, "a\x00b.example");
+    defer a.free(detailed.text);
+    try testing.expect(detailed.violations.std3);
+    try testing.expect(!detailed.violations.disallowed);
+    // C1 controls are disallowed by the mapping table.
+    try testing.expectError(error.DisallowedCodePoint, unorm.toAsciiAlloc(a, .{}, "a\u{0085}b.example"));
+    // Ill-formed UTF-8 is rejected outright.
+    try testing.expectError(error.InvalidUtf8, unorm.toAsciiAlloc(a, .{}, "a\xFF.example"));
+    try testing.expectError(error.InvalidUtf8, unorm.toUnicodeAlloc(a, .{}, "xn--\xC3\x28"));
+}
+
+test "IDNA bidi rule violations" {
+    const a = testing.allocator;
+    // RTL label with both EN and AN: B4.
+    var v = try unorm.validateDomain(a, .{}, "\u{05D0}0\u{0660}\u{05D0}.example");
+    try testing.expect(v.bidi_4);
+    // LTR label ending with ON in a Bidi domain: B6.
+    v = try unorm.validateDomain(a, .{}, "a!\u{05D0}.example");
+    try testing.expect(v.bidi_6);
+    // Label starting with EN in a Bidi domain: B1.
+    v = try unorm.validateDomain(a, .{}, "0a.\u{05D0}");
+    try testing.expect(v.bidi_1);
+    // RTL label containing an L code point: B2.
+    v = try unorm.validateDomain(a, .{}, "\u{05D0}a\u{05D0}.example");
+    try testing.expect(v.bidi_2);
+    // RTL label ending with ET: B3.
+    v = try unorm.validateDomain(a, .{}, "\u{05D0}!.\u{05D0}");
+    try testing.expect(v.bidi_3);
+    // No bidi checks outside a Bidi domain.
+    v = try unorm.validateDomain(a, .{}, "0a.example");
+    try testing.expect(!v.bidi_1 and !v.any());
+    // check_bidi=false suppresses the criteria.
+    v = try unorm.validateDomain(a, .{ .check_bidi = false }, "0a.\u{05D0}");
+    try testing.expect(!v.bidi_1);
+}
+
+test "IDNA CONTEXTJ edge cases" {
+    const a = testing.allocator;
+    // ZWNJ at label start: C1.
+    var v = try unorm.validateDomain(a, .{}, "\u{200C}abc.example");
+    try testing.expect(v.contextj_zwnj);
+    // ZWNJ between joining types L and R (Arabic beh +
+    // ZWNJ + beh): valid.
+    v = try unorm.validateDomain(a, .{}, "\u{0628}\u{200C}\u{0628}.example");
+    try testing.expect(!v.contextj_zwnj);
+    // ZWNJ after a transparent mark only: the backward
+    // scan skips T and finds no L/D: C1.
+    v = try unorm.validateDomain(a, .{}, "a\u{064B}\u{200C}\u{0628}.example");
+    try testing.expect(v.contextj_zwnj);
+    // ZWNJ after virama: valid without the joining scan.
+    v = try unorm.validateDomain(a, .{}, "\u{0915}\u{094D}\u{200C}\u{0915}.example");
+    try testing.expect(!v.contextj_zwnj);
+    // ZWJ after a non-virama mark: C2.
+    v = try unorm.validateDomain(a, .{}, "\u{0915}\u{0939}\u{200D}\u{0915}.example");
+    try testing.expect(v.contextj_zwj);
+    // check_joiners=false suppresses CONTEXTJ.
+    v = try unorm.validateDomain(a, .{ .check_joiners = false }, "\u{200C}abc.example");
+    try testing.expect(!v.contextj_zwnj);
+}
+
+test "IDNA CONTEXTO edge cases" {
+    const a = testing.allocator;
+    const opts = unorm.IdnaOptions{ .check_contexto = true };
+    // Katakana middle dot without Japanese script: C7.
+    var v = try unorm.validateDomain(a, opts, "a\u{30FB}b.example");
+    try testing.expect(v.contexto_katakana_dot);
+    v = try unorm.validateDomain(a, opts, "\u{30A2}\u{30FB}\u{30A2}.example");
+    try testing.expect(!v.contexto_katakana_dot);
+    // Arabic-Indic and Extended Arabic-Indic mixing: C8/C9.
+    v = try unorm.validateDomain(a, opts, "\u{0627}\u{0660}\u{06F0}.example");
+    try testing.expect(v.contexto_arabic_indic and v.contexto_extended_arabic_indic);
+    // Greek lower numeral sign not followed by Greek: C4.
+    v = try unorm.validateDomain(a, opts, "\u{0375}a.example");
+    try testing.expect(v.contexto_greek_numeral);
+    v = try unorm.validateDomain(a, opts, "\u{0375}\u{03B1}.example");
+    try testing.expect(!v.contexto_greek_numeral);
+    // Geresh not preceded by Hebrew: C5.
+    v = try unorm.validateDomain(a, opts, "a\u{05F3}.example");
+    try testing.expect(v.contexto_geresh);
+    v = try unorm.validateDomain(a, opts, "\u{05D0}\u{05F3}\u{05EA}.example");
+    try testing.expect(!v.contexto_geresh);
+}
+
+test "IDNA Punycode bombs fail safely" {
+    const a = testing.allocator;
+    // Overflow bomb: long run of the largest digit.
+    var bomb: std.ArrayList(u8) = .empty;
+    defer bomb.deinit(a);
+    try bomb.appendSlice(a, "xn--");
+    try bomb.appendNTimes(a, '9', 10_000);
+    try testing.expectError(error.PunycodeError, unorm.toUnicodeAlloc(a, .{}, bomb.items));
+    // Expansion bomb: each 'a' inserts one code point;
+    // output stays proportional to input and the label
+    // length check fires.
+    var expand: std.ArrayList(u8) = .empty;
+    defer expand.deinit(a);
+    try expand.appendSlice(a, "xn--");
+    try expand.appendNTimes(a, 'a', 100_000);
+    const result = try unorm.toUnicodeDetailedAlloc(a, .{}, expand.items);
+    defer a.free(result.text);
+    try testing.expect(result.text.len > 100_000);
+    const ascii = try unorm.toAsciiDetailedAlloc(a, .{}, expand.items);
+    defer a.free(ascii.text);
+    try testing.expect(ascii.violations.label_length);
+    // Non-ASCII inside an A-label: P4, label unchanged.
+    const non_ascii = try unorm.toUnicodeDetailedAlloc(a, .{}, "xn--a-\u{00E4}.example");
+    defer a.free(non_ascii.text);
+    try testing.expect(non_ascii.violations.punycode);
+    try testing.expectEqualSlices(u8, "xn--a-\u{00E4}.example", non_ascii.text);
+    // Surrogate code points cannot be encoded: A3.
+    const surrogate = try unorm.toAsciiCodePointsAlloc(a, .{}, &.{ 'a', 0xD900, 'z' });
+    defer a.free(surrogate.code_points);
+    try testing.expect(surrogate.violations.punycode_encode);
+    try testing.expect(surrogate.violations.disallowed);
+}
+
+test "IDNA empty inputs and root labels" {
+    const a = testing.allocator;
+    try testing.expectError(error.EmptyLabel, unorm.toUnicodeAlloc(a, .{}, ""));
+    try testing.expectError(error.LabelTooLong, unorm.toAsciiAlloc(a, .{}, ""));
+    // Trailing root label: fine for toUnicode, an empty
+    // label for toAscii length verification.
+    const uni = try unorm.toUnicodeAlloc(a, .{}, "example.com.");
+    defer a.free(uni);
+    try testing.expectEqualSlices(u8, "example.com.", uni);
+    try testing.expectError(error.LabelTooLong, unorm.toAsciiAlloc(a, .{}, "example.com."));
+    const relaxed = try unorm.toAsciiAlloc(a, .{ .verify_dns_length = false }, "example.com.");
+    defer a.free(relaxed);
+    try testing.expectEqualSlices(u8, "example.com.", relaxed);
+    // Into-buffer variants report NoSpaceLeft.
+    var tiny: [4]u8 = undefined;
+    try testing.expectError(error.NoSpaceLeft, unorm.toAsciiInto(a, &tiny, .{}, "bücher.example"));
+    var buf: [64]u8 = undefined;
+    const written = try unorm.toAsciiInto(a, &buf, .{}, "bücher.example");
+    try testing.expectEqualSlices(u8, "xn--bcher-kva.example", written);
 }
