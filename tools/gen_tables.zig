@@ -298,7 +298,11 @@ fn buildDecompTable(
     }
 }
 
-fn emitTwoStage(
+/// Emit the two stage arrays of a two-stage property table.
+/// The lookup itself is the generic TwoStage/ClassTable/
+/// BoolTable in src/tables/unicode_data.zig; the generator
+/// emits data only.
+fn emitStageArrays(
     writer: *std.Io.Writer,
     allocator: Allocator,
     name: []const u8,
@@ -342,12 +346,6 @@ fn emitTwoStage(
         try writer.writeAll("\n    },\n");
     }
     try writer.writeAll("};\n");
-    try writer.print(
-        \\pub inline fn {s}(cp: u21) u8 {{
-        \\    return {s}_stage2[{s}_stage1[cp >> 8]][cp & 0xFF];
-        \\}}
-        \\
-    , .{ name, name, name });
 }
 
 fn snakeCase(allocator: Allocator, s: []const u8) ![]u8 {
@@ -376,6 +374,81 @@ fn emitClassEnum(
         const tag = try snakeCase(allocator, v);
         defer allocator.free(tag);
         try writer.print("    {s} = {d},\n", .{ tag, i });
+    }
+    try writer.writeAll("};\n");
+}
+
+/// Emit a one-to-many mapping table: sorted DecompEntry array
+/// plus code point blob. Entries must be sorted by code point
+/// with blob offsets already assigned.
+fn emitSeqTable(
+    writer: *std.Io.Writer,
+    name: []const u8,
+    entries: []const DecompEntry,
+    blob: []const u21,
+) !void {
+    try writer.print("pub const {s} = [_]DecompEntry{{\n", .{name});
+    for (entries) |e| {
+        try writer.print("    .{{ .cp = 0x{X}, .offset = {d}, .len = {d} }},\n", .{ e.cp, e.offset, e.len });
+    }
+    try writer.writeAll("};\n");
+    try writer.print("pub const {s}_blob = [_]u21{{", .{name});
+    for (blob, 0..) |v, i| {
+        if (i % 12 == 0) try writer.writeAll("\n    ");
+        try writer.print("0x{X}, ", .{v});
+    }
+    try writer.writeAll("\n};\n");
+}
+
+/// Emit a one-to-many mapping table from a code point to
+/// sequence map, sorted by code point.
+fn emitSeqTableFromMap(
+    writer: *std.Io.Writer,
+    allocator: Allocator,
+    name: []const u8,
+    map: *const std.AutoHashMap(u21, []const u21),
+) !void {
+    var entries: std.ArrayList(DecompEntry) = .empty;
+    defer entries.deinit(allocator);
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        try entries.append(allocator, .{
+            .cp = entry.key_ptr.*,
+            .offset = 0,
+            .len = @intCast(entry.value_ptr.*.len),
+        });
+    }
+    std.sort.block(DecompEntry, entries.items, {}, struct {
+        fn lt(_: void, a: DecompEntry, b: DecompEntry) bool {
+            return a.cp < b.cp;
+        }
+    }.lt);
+    var blob: std.ArrayList(u21) = .empty;
+    defer blob.deinit(allocator);
+    for (entries.items) |*e| {
+        e.offset = @intCast(blob.items.len);
+        try blob.appendSlice(allocator, map.get(e.cp).?);
+    }
+    try emitSeqTable(writer, name, entries.items, blob.items);
+}
+
+const PairItem = struct { key: u64, value: u21 };
+
+/// Emit a sorted key-to-code-point pair table with its entry
+/// type. Items must be sorted by key.
+fn emitPairTable(
+    writer: *std.Io.Writer,
+    type_name: []const u8,
+    table_name: []const u8,
+    key_field: []const u8,
+    key_type: []const u8,
+    value_field: []const u8,
+    items: []const PairItem,
+) !void {
+    try writer.print("pub const {s} = struct {{ {s}: {s}, {s}: u21 }};\n", .{ type_name, key_field, key_type, value_field });
+    try writer.print("pub const {s} = [_]{s}{{\n", .{ table_name, type_name });
+    for (items) |p| {
+        try writer.print("    .{{ .{s} = 0x{X}, .{s} = 0x{X} }},\n", .{ key_field, p.key, value_field, p.value });
     }
     try writer.writeAll("};\n");
 }
@@ -432,28 +505,18 @@ pub fn main(init: std.process.Init) !void {
         \\
     );
 
-    try emitTwoStage(w, allocator, "ccc", &ucd.ccc);
-    try emitTwoStage(w, allocator, "quick_check", &ucd.quick_check);
+    try emitStageArrays(w, allocator, "ccc", &ucd.ccc);
+    try emitStageArrays(w, allocator, "quick_check", &ucd.quick_check);
 
     // Canonical decomposition (fully expanded).
+    try w.writeAll("pub const DecompEntry = struct { cp: u21, offset: u32, len: u8 };\n");
     {
         var entries: std.ArrayList(DecompEntry) = .empty;
         defer entries.deinit(allocator);
         var blob: std.ArrayList(u21) = .empty;
         defer blob.deinit(allocator);
         try buildDecompTable(allocator, &ucd, false, &entries, &blob);
-        try w.writeAll("pub const DecompEntry = struct { cp: u21, offset: u32, len: u8 };\n");
-        try w.writeAll("pub const canon_decomp = [_]DecompEntry{\n");
-        for (entries.items) |e| {
-            try w.print("    .{{ .cp = 0x{X}, .offset = {d}, .len = {d} }},\n", .{ e.cp, e.offset, e.len });
-        }
-        try w.writeAll("};\n");
-        try w.writeAll("pub const canon_decomp_blob = [_]u21{");
-        for (blob.items, 0..) |v, i| {
-            if (i % 12 == 0) try w.writeAll("\n    ");
-            try w.print("0x{X}, ", .{v});
-        }
-        try w.writeAll("\n};\n");
+        try emitSeqTable(w, "canon_decomp", entries.items, blob.items);
     }
 
     if (enable_nfkc) {
@@ -462,23 +525,12 @@ pub fn main(init: std.process.Init) !void {
         var blob: std.ArrayList(u21) = .empty;
         defer blob.deinit(allocator);
         try buildDecompTable(allocator, &ucd, true, &entries, &blob);
-        try w.writeAll("pub const compat_decomp = [_]DecompEntry{\n");
-        for (entries.items) |e| {
-            try w.print("    .{{ .cp = 0x{X}, .offset = {d}, .len = {d} }},\n", .{ e.cp, e.offset, e.len });
-        }
-        try w.writeAll("};\n");
-        try w.writeAll("pub const compat_decomp_blob = [_]u21{");
-        for (blob.items, 0..) |v, i| {
-            if (i % 12 == 0) try w.writeAll("\n    ");
-            try w.print("0x{X}, ", .{v});
-        }
-        try w.writeAll("\n};\n");
+        try emitSeqTable(w, "compat_decomp", entries.items, blob.items);
     }
 
     // Composition pairs.
     {
-        const Pair = struct { key: u64, composite: u21 };
-        var pairs: std.ArrayList(Pair) = .empty;
+        var pairs: std.ArrayList(PairItem) = .empty;
         defer pairs.deinit(allocator);
         var it = ucd.canon_direct.iterator();
         while (it.next()) |entry| {
@@ -489,107 +541,41 @@ pub fn main(init: std.process.Init) !void {
             if (ucd.full_composition_exclusion.contains(cp)) continue;
             try pairs.append(allocator, .{
                 .key = (@as(u64, direct[0]) << 21) | direct[1],
-                .composite = cp,
+                .value = cp,
             });
         }
-        std.sort.block(Pair, pairs.items, {}, struct {
-            fn lt(_: void, a: Pair, b: Pair) bool {
+        std.sort.block(PairItem, pairs.items, {}, struct {
+            fn lt(_: void, a: PairItem, b: PairItem) bool {
                 return a.key < b.key;
             }
         }.lt);
-        try w.writeAll("pub const CompositionPair = struct { key: u64, composite: u21 };\n");
-        try w.writeAll("pub const composition_pairs = [_]CompositionPair{\n");
-        for (pairs.items) |p| {
-            try w.print("    .{{ .key = 0x{X}, .composite = 0x{X} }},\n", .{ p.key, p.composite });
-        }
-        try w.writeAll("};\n");
+        try emitPairTable(w, "CompositionPair", "composition_pairs", "key", "u64", "composite", pairs.items);
     }
 
     if (enable_case_folding) {
-        // Full folding.
-        var entries: std.ArrayList(DecompEntry) = .empty;
-        defer entries.deinit(allocator);
-        var blob: std.ArrayList(u21) = .empty;
-        defer blob.deinit(allocator);
-        var it = ucd.fold_full.iterator();
-        while (it.next()) |entry| {
-            try entries.append(allocator, .{
-                .cp = entry.key_ptr.*,
-                .offset = @intCast(blob.items.len),
-                .len = @intCast(entry.value_ptr.*.len),
-            });
-            try blob.appendSlice(allocator, entry.value_ptr.*);
-        }
-        std.sort.block(DecompEntry, entries.items, {}, struct {
-            fn lt(_: void, a: DecompEntry, b: DecompEntry) bool {
-                return a.cp < b.cp;
-            }
-        }.lt);
-        // Rebuild blob in sorted order.
-        blob.clearRetainingCapacity();
-        for (entries.items) |*e| {
-            e.offset = @intCast(blob.items.len);
-            try blob.appendSlice(allocator, ucd.fold_full.get(e.cp).?);
-        }
-        try w.writeAll("pub const fold_full = [_]DecompEntry{\n");
-        for (entries.items) |e| {
-            try w.print("    .{{ .cp = 0x{X}, .offset = {d}, .len = {d} }},\n", .{ e.cp, e.offset, e.len });
-        }
-        try w.writeAll("};\n");
-        try w.writeAll("pub const fold_full_blob = [_]u21{");
-        for (blob.items, 0..) |v, i| {
-            if (i % 12 == 0) try w.writeAll("\n    ");
-            try w.print("0x{X}, ", .{v});
-        }
-        try w.writeAll("\n};\n");
-
-        // Simple folding.
-        const SimplePair = struct { cp: u21, folded: u21 };
-        var simple: std.ArrayList(SimplePair) = .empty;
+        try emitSeqTableFromMap(w, allocator, "fold_full", &ucd.fold_full);
+        var simple: std.ArrayList(PairItem) = .empty;
         defer simple.deinit(allocator);
         var sit = ucd.fold_simple.iterator();
         while (sit.next()) |entry| {
-            try simple.append(allocator, .{ .cp = entry.key_ptr.*, .folded = entry.value_ptr.* });
+            try simple.append(allocator, .{ .key = entry.key_ptr.*, .value = entry.value_ptr.* });
         }
-        std.sort.block(SimplePair, simple.items, {}, struct {
-            fn lt(_: void, a: SimplePair, b: SimplePair) bool {
-                return a.cp < b.cp;
+        std.sort.block(PairItem, simple.items, {}, struct {
+            fn lt(_: void, a: PairItem, b: PairItem) bool {
+                return a.key < b.key;
             }
         }.lt);
-        try w.writeAll("pub const SimpleFold = struct { cp: u21, folded: u21 };\n");
-        try w.writeAll("pub const fold_simple = [_]SimpleFold{\n");
-        for (simple.items) |p| {
-            try w.print("    .{{ .cp = 0x{X}, .folded = 0x{X} }},\n", .{ p.cp, p.folded });
-        }
-        try w.writeAll("};\n");
+        try emitPairTable(w, "SimpleFold", "fold_simple", "cp", "u21", "folded", simple.items);
     }
 
     if (enable_segmentation) {
         try emitClassEnum(w, allocator, "WbClass", ucd.wb_values.items);
-        try emitTwoStage(w, allocator, "wb_class_raw", &ucd.wb_class);
-        try w.writeAll(
-            \\pub inline fn wbClass(cp: u21) WbClass {
-            \\    return @enumFromInt(wb_class_raw(cp));
-            \\}
-            \\
-        );
+        try emitStageArrays(w, allocator, "wb", &ucd.wb_class);
         try emitClassEnum(w, allocator, "SbClass", ucd.sb_values.items);
-        try emitTwoStage(w, allocator, "sb_class_raw", &ucd.sb_class);
-        try w.writeAll(
-            \\pub inline fn sbClass(cp: u21) SbClass {
-            \\    return @enumFromInt(sb_class_raw(cp));
-            \\}
-            \\
-        );
+        try emitStageArrays(w, allocator, "sb", &ucd.sb_class);
         var pict_table: [max_cp]u8 = @splat(0);
         for (0..max_cp) |i| pict_table[i] = if (ucd.ext_pict[i]) 1 else 0;
-        try emitTwoStage(w, allocator, "ext_pict_raw", &pict_table);
-        try w.writeAll(
-            \\pub inline fn isExtendedPictographic(cp: u21) bool {
-            \\    return ext_pict_raw(cp) != 0;
-            \\}
-            \\
-        );
+        try emitStageArrays(w, allocator, "ext_pict", &pict_table);
     }
 
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = out_alloc.written() });

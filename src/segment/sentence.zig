@@ -2,7 +2,8 @@
 
 const std = @import("std");
 const shell = @import("shell.zig");
-const tables = @import("tables");
+const ud = @import("../tables/unicode_data.zig");
+const build_options = @import("build_options");
 
 const Error = shell.Error;
 const Span = shell.Span;
@@ -11,7 +12,7 @@ const decodeAt = shell.decodeAt;
 const prevCp = shell.prevCp;
 const requireEnabled = shell.requireEnabled;
 
-const SbClass = tables.SbClass;
+const SbClass = ud.SbClass;
 
 fn sbIgnored(class: SbClass) bool {
     return class == .extend or class == .format;
@@ -32,12 +33,12 @@ const SbInfo = struct {
 
 fn sbInfo(input: []const u8, pos: usize) Error!SbInfo {
     const info = try decodeAt(input, pos);
-    return .{ .info = info, .class = tables.sbClass(info.cp) };
+    return .{ .info = info, .class = ud.sbClass(info.cp) };
 }
 
 fn sbPrev(input: []const u8, pos: usize) Error!?SbInfo {
     const back = (try prevCp(input, pos)) orelse return null;
-    return .{ .info = back, .class = tables.sbClass(back.cp) };
+    return .{ .info = back, .class = ud.sbClass(back.cp) };
 }
 
 fn sbPrevSignificant(input: []const u8, pos: usize) Error!?SbInfo {
@@ -152,19 +153,18 @@ fn sbBreakAt(input: []const u8, pos: usize) Error!bool {
     return false;
 }
 
-/// Iterator over sentence segments (UAX #29 sentence boundaries).
-pub const SentenceIterator = struct {
+const EnabledSentenceIterator = struct {
     input: []const u8,
     pos: usize = 0,
 
     /// Create an iterator over `input`.
-    pub fn init(input: []const u8) SentenceIterator {
+    pub fn init(input: []const u8) EnabledSentenceIterator {
         requireEnabled();
         return .{ .input = input };
     }
 
     /// Next segment, or null at end of input.
-    pub fn next(self: *SentenceIterator) Error!?Span {
+    pub fn next(self: *EnabledSentenceIterator) Error!?Span {
         if (self.pos >= self.input.len) return null;
         const start = self.pos;
         self.pos = (try decodeAt(self.input, self.pos)).end;
@@ -173,6 +173,21 @@ pub const SentenceIterator = struct {
             self.pos = (try decodeAt(self.input, self.pos)).end;
         }
         return .{ .start = start, .end = self.pos };
+    }
+};
+
+/// Iterator over sentence segments (UAX #29 sentence
+/// boundaries). When the segmentation build option is false,
+/// initialization is a compile error naming the option.
+pub const SentenceIterator = if (build_options.enable_segmentation) EnabledSentenceIterator else DisabledSentenceIterator;
+
+const DisabledSentenceIterator = struct {
+    pub fn init(_: []const u8) DisabledSentenceIterator {
+        @compileError("unorm: segmentation used but the package was built with -Dsegmentation=false");
+    }
+
+    pub fn next(_: *DisabledSentenceIterator) Error!?Span {
+        unreachable;
     }
 };
 

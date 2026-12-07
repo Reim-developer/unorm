@@ -5,7 +5,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const utf8 = @import("../utf8.zig");
-const tables = @import("tables");
+const ud = @import("../tables/unicode_data.zig");
 const build_options = @import("build_options");
 
 /// Errors reported by case folding operations.
@@ -29,21 +29,9 @@ pub const max_fold_len = 3;
 /// slice. Code points without a mapping fold to themselves.
 pub fn foldFullCp(cp: u21, buf: *[max_fold_len]u21) []const u21 {
     requireEnabled();
-    const entries = &tables.fold_full;
-    var lo: usize = 0;
-    var hi: usize = entries.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (entries[mid].cp < cp) {
-            lo = mid + 1;
-        } else if (entries[mid].cp > cp) {
-            hi = mid;
-        } else {
-            const e = entries[mid];
-            const seq = tables.fold_full_blob[e.offset..][0..e.len];
-            @memcpy(buf[0..seq.len], seq);
-            return buf[0..seq.len];
-        }
+    if (ud.foldFullSeq(cp)) |seq| {
+        @memcpy(buf[0..seq.len], seq);
+        return buf[0..seq.len];
     }
     buf[0] = cp;
     return buf[0..1];
@@ -52,20 +40,7 @@ pub fn foldFullCp(cp: u21, buf: *[max_fold_len]u21) []const u21 {
 /// Simple case folding of `cp` (a single code point).
 pub fn foldSimpleCp(cp: u21) u21 {
     requireEnabled();
-    const entries = &tables.fold_simple;
-    var lo: usize = 0;
-    var hi: usize = entries.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (entries[mid].cp < cp) {
-            lo = mid + 1;
-        } else if (entries[mid].cp > cp) {
-            hi = mid;
-        } else {
-            return entries[mid].folded;
-        }
-    }
-    return cp;
+    return ud.foldSimpleValue(cp) orelse cp;
 }
 
 /// Fold `input` with full case folding, allocating the result.

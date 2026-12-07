@@ -1,14 +1,103 @@
 //! Lookups over the generated Unicode data tables: canonical
 //! combining class, decomposition, composition, quick-check
-//! values, and Hangul syllable arithmetic (UAX #15 Section 3).
+//! values, segmentation classes, case folding mappings, and
+//! Hangul syllable arithmetic (UAX #15 Section 3).
+//!
+//! All property tables share one shape: a two-stage table with
+//! 256-entry blocks, generated as stage arrays by
+//! tools/gen_tables.zig and read through the generic TwoStage,
+//! ClassTable, and BoolTable lookups below. Sorted mapping
+//! tables (decompositions, foldings) are read through the
+//! generic seqLookup and pairLookup binary searches.
 
 const std = @import("std");
 const tables = @import("tables");
 const build_options = @import("build_options");
 
+// ---------------------------------------------------------------------
+// Generic table lookups
+// ---------------------------------------------------------------------
+
+/// Two-stage property table lookup: stage1 maps each 256-code
+/// point block to a deduplicated stage2 block.
+pub fn TwoStage(comptime stage1: []const u16, comptime stage2: []const [256]u8) type {
+    return struct {
+        pub inline fn get(cp: u21) u8 {
+            return stage2[stage1[cp >> 8]][cp & 0xFF];
+        }
+    };
+}
+
+/// Two-stage lookup returning a class enum value.
+pub fn ClassTable(comptime Class: type, comptime stage1: []const u16, comptime stage2: []const [256]u8) type {
+    return struct {
+        pub inline fn get(cp: u21) Class {
+            return @fromBackingInt(@intCast(stage2[stage1[cp >> 8]][cp & 0xFF]));
+        }
+    };
+}
+
+/// Two-stage lookup returning a boolean property value.
+pub fn BoolTable(comptime stage1: []const u16, comptime stage2: []const [256]u8) type {
+    return struct {
+        pub inline fn get(cp: u21) bool {
+            return stage2[stage1[cp >> 8]][cp & 0xFF] != 0;
+        }
+    };
+}
+
+/// Binary search in a sorted one-to-many mapping table. Returns
+/// the mapped sequence, or null when `cp` has no entry.
+pub fn seqLookup(entries: []const tables.DecompEntry, blob: []const u21, cp: u21) ?[]const u21 {
+    var lo: usize = 0;
+    var hi: usize = entries.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (entries[mid].cp < cp) {
+            lo = mid + 1;
+        } else if (entries[mid].cp > cp) {
+            hi = mid;
+        } else {
+            const e = entries[mid];
+            return blob[e.offset..][0..e.len];
+        }
+    }
+    return null;
+}
+
+/// Binary search in a sorted pair table by key. Returns the
+/// matching entry, or null when `key` has no entry.
+pub fn pairLookup(
+    comptime Entry: type,
+    entries: []const Entry,
+    key: u64,
+    comptime keyFn: fn (Entry) u64,
+) ?Entry {
+    var lo: usize = 0;
+    var hi: usize = entries.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const mid_key = keyFn(entries[mid]);
+        if (mid_key < key) {
+            lo = mid + 1;
+        } else if (mid_key > key) {
+            hi = mid;
+        } else {
+            return entries[mid];
+        }
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------
+// Normalization data
+// ---------------------------------------------------------------------
+
+const ccc_table = TwoStage(&tables.ccc_stage1, &tables.ccc_stage2);
+
 /// Canonical combining class of a code point (0 for starters).
 pub inline fn ccc(cp: u21) u8 {
-    return tables.ccc(cp);
+    return ccc_table.get(cp);
 }
 
 /// Quick-check value of a code point for one normalization form.
@@ -32,6 +121,8 @@ pub const Form = enum {
     }
 };
 
+const quick_check_table = TwoStage(&tables.quick_check_stage1, &tables.quick_check_stage2);
+
 /// Quick-check value of `cp` for `form`.
 pub inline fn quickCheck(form: Form, cp: u21) QuickCheck {
     const shift: u3 = switch (form) {
@@ -40,7 +131,7 @@ pub inline fn quickCheck(form: Form, cp: u21) QuickCheck {
         .nfkc => 4,
         .nfkd => 6,
     };
-    return @fromBackingInt(@intCast(@as(u2, @truncate(tables.quick_check(cp) >> shift))));
+    return @fromBackingInt(@intCast(@as(u2, @truncate(quick_check_table.get(cp) >> shift))));
 }
 
 // Hangul syllable constants (Unicode Standard, Section 3.12).
@@ -77,36 +168,19 @@ pub fn decompose(form: Form, cp: u21, buf: *[max_decomp_len]u21) []const u21 {
         // points reject compatibility forms at compile time
         // when the nfkc build option is false.
         if (comptime build_options.enable_nfkc) {
-            if (lookupDecomp(&tables.compat_decomp, &tables.compat_decomp_blob, cp)) |seq| {
+            if (seqLookup(&tables.compat_decomp, &tables.compat_decomp_blob, cp)) |seq| {
                 @memcpy(buf[0..seq.len], seq);
                 return buf[0..seq.len];
             }
         } else unreachable;
     } else {
-        if (lookupDecomp(&tables.canon_decomp, &tables.canon_decomp_blob, cp)) |seq| {
+        if (seqLookup(&tables.canon_decomp, &tables.canon_decomp_blob, cp)) |seq| {
             @memcpy(buf[0..seq.len], seq);
             return buf[0..seq.len];
         }
     }
     buf[0] = cp;
     return buf[0..1];
-}
-
-fn lookupDecomp(entries: []const tables.DecompEntry, blob: []const u21, cp: u21) ?[]const u21 {
-    var lo: usize = 0;
-    var hi: usize = entries.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (entries[mid].cp < cp) {
-            lo = mid + 1;
-        } else if (entries[mid].cp > cp) {
-            hi = mid;
-        } else {
-            const e = entries[mid];
-            return blob[e.offset..][0..e.len];
-        }
-    }
-    return null;
 }
 
 /// Compose a starter and a following code point into their primary
@@ -129,20 +203,64 @@ pub fn compose(starter: u21, second: u21) ?u21 {
         return @intCast(@as(u32, starter) + (second - t_base));
     }
     const key = (@as(u64, starter) << 21) | second;
-    const pairs = &tables.composition_pairs;
-    var lo: usize = 0;
-    var hi: usize = pairs.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (pairs[mid].key < key) {
-            lo = mid + 1;
-        } else if (pairs[mid].key > key) {
-            hi = mid;
-        } else {
-            return pairs[mid].composite;
+    const pair = pairLookup(tables.CompositionPair, &tables.composition_pairs, key, struct {
+        fn keyOf(e: tables.CompositionPair) u64 {
+            return e.key;
         }
-    }
-    return null;
+    }.keyOf) orelse return null;
+    return pair.composite;
+}
+
+// ---------------------------------------------------------------------
+// Case folding data
+// ---------------------------------------------------------------------
+
+/// Full case folding sequence of `cp`, or null when `cp` folds
+/// to itself.
+pub fn foldFullSeq(cp: u21) ?[]const u21 {
+    if (comptime !build_options.enable_case_folding) unreachable;
+    return seqLookup(&tables.fold_full, &tables.fold_full_blob, cp);
+}
+
+/// Simple case folding of `cp`, or null when `cp` folds to
+/// itself.
+pub fn foldSimpleValue(cp: u21) ?u21 {
+    if (comptime !build_options.enable_case_folding) unreachable;
+    const pair = pairLookup(tables.SimpleFold, &tables.fold_simple, cp, struct {
+        fn keyOf(e: tables.SimpleFold) u64 {
+            return e.cp;
+        }
+    }.keyOf) orelse return null;
+    return pair.folded;
+}
+
+// ---------------------------------------------------------------------
+// Segmentation data
+// ---------------------------------------------------------------------
+
+/// Word_Break property values (UAX #29).
+pub const WbClass = tables.WbClass;
+
+/// Sentence_Break property values (UAX #29).
+pub const SbClass = tables.SbClass;
+
+const wb_table = ClassTable(WbClass, &tables.wb_stage1, &tables.wb_stage2);
+const sb_table = ClassTable(SbClass, &tables.sb_stage1, &tables.sb_stage2);
+const ext_pict_table = BoolTable(&tables.ext_pict_stage1, &tables.ext_pict_stage2);
+
+/// Word_Break class of `cp`.
+pub inline fn wbClass(cp: u21) WbClass {
+    return wb_table.get(cp);
+}
+
+/// Sentence_Break class of `cp`.
+pub inline fn sbClass(cp: u21) SbClass {
+    return sb_table.get(cp);
+}
+
+/// True when `cp` has the Extended_Pictographic property.
+pub inline fn isExtendedPictographic(cp: u21) bool {
+    return ext_pict_table.get(cp);
 }
 
 test "hangul decompose and compose" {

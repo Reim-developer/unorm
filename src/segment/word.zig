@@ -2,7 +2,8 @@
 
 const std = @import("std");
 const shell = @import("shell.zig");
-const tables = @import("tables");
+const ud = @import("../tables/unicode_data.zig");
+const build_options = @import("build_options");
 
 const Error = shell.Error;
 const Span = shell.Span;
@@ -11,7 +12,7 @@ const decodeAt = shell.decodeAt;
 const prevCp = shell.prevCp;
 const requireEnabled = shell.requireEnabled;
 
-const WbClass = tables.WbClass;
+const WbClass = ud.WbClass;
 
 fn wbIgnored(class: WbClass) bool {
     return class == .extend or class == .format or class == .zwj;
@@ -31,8 +32,8 @@ fn wbInfo(input: []const u8, pos: usize) Error!WbInfo {
     const info = try decodeAt(input, pos);
     return .{
         .info = info,
-        .class = tables.wbClass(info.cp),
-        .ext_pict = tables.isExtendedPictographic(info.cp),
+        .class = ud.wbClass(info.cp),
+        .ext_pict = ud.isExtendedPictographic(info.cp),
     };
 }
 
@@ -40,8 +41,8 @@ fn wbPrev(input: []const u8, pos: usize) Error!?WbInfo {
     const back = (try prevCp(input, pos)) orelse return null;
     return .{
         .info = back,
-        .class = tables.wbClass(back.cp),
-        .ext_pict = tables.isExtendedPictographic(back.cp),
+        .class = ud.wbClass(back.cp),
+        .ext_pict = ud.isExtendedPictographic(back.cp),
     };
 }
 
@@ -171,21 +172,18 @@ fn wbBreakAt(input: []const u8, pos: usize) Error!bool {
     return true;
 }
 
-/// Iterator over word segments (UAX #29 word boundaries).
-/// Segments include whitespace and punctuation segments; use
-/// `isWordSegment` to identify word-like segments.
-pub const WordIterator = struct {
+const EnabledWordIterator = struct {
     input: []const u8,
     pos: usize = 0,
 
     /// Create an iterator over `input`.
-    pub fn init(input: []const u8) WordIterator {
+    pub fn init(input: []const u8) EnabledWordIterator {
         requireEnabled();
         return .{ .input = input };
     }
 
     /// Next segment, or null at end of input.
-    pub fn next(self: *WordIterator) Error!?Span {
+    pub fn next(self: *EnabledWordIterator) Error!?Span {
         if (self.pos >= self.input.len) return null;
         const start = self.pos;
         self.pos = (try decodeAt(self.input, self.pos)).end;
@@ -204,7 +202,7 @@ pub fn isWordSegment(input: []const u8, span: Span) bool {
     var pos = span.start;
     while (pos < span.end) {
         const info = decodeAt(input, pos) catch return false;
-        const class = tables.wbClass(info.cp);
+        const class = ud.wbClass(info.cp);
         if (wbIgnored(class)) {
             pos = info.end;
             continue;
@@ -213,6 +211,23 @@ pub fn isWordSegment(input: []const u8, span: Span) bool {
     }
     return false;
 }
+
+/// Iterator over word segments (UAX #29 word boundaries).
+/// Segments include whitespace and punctuation segments; use
+/// `isWordSegment` to identify word-like segments. When the
+/// segmentation build option is false, initialization is a
+/// compile error naming the option.
+pub const WordIterator = if (build_options.enable_segmentation) EnabledWordIterator else DisabledWordIterator;
+
+const DisabledWordIterator = struct {
+    pub fn init(_: []const u8) DisabledWordIterator {
+        @compileError("unorm: segmentation used but the package was built with -Dsegmentation=false");
+    }
+
+    pub fn next(_: *DisabledWordIterator) Error!?Span {
+        unreachable;
+    }
+};
 
 test "word segmentation basics" {
     const t = std.testing;
