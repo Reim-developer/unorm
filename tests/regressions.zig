@@ -11,4 +11,5 @@ test {
     _ = @import("regressions/006_IdenticalLevelCodePointOrder.zig");
     _ = @import("regressions/007_ShiftedPrimaryOnlyQuaternary.zig");
     _ = @import("regressions/008_IdnaAsciiDecodedLabel.zig");
+    _ = @import("regressions/009_PunycodeLeadingDelimiter.zig");
 }
