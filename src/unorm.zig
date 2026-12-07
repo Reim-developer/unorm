@@ -36,6 +36,8 @@ const word_mod = @import("segment/word.zig");
 const sentence_mod = @import("segment/sentence.zig");
 const line_mod = @import("segment/line.zig");
 const collate_mod = @import("collate/collate.zig");
+const idna_mod = @import("idna/idna.zig");
+const punycode_mod = @import("idna/punycode.zig");
 
 /// The pinned Unicode version of the generated data tables.
 pub const unicode_version = "16.0.0";
@@ -208,6 +210,55 @@ pub const sortKeyCodePointsInto = collate_mod.sortKeyCodePointsInto;
 /// materializing sort keys.
 pub const collateCompareCodePoints = collate_mod.compareCodePoints;
 
+/// IDNA processing options (UTS #46).
+pub const IdnaOptions = idna_mod.Options;
+
+/// IDNA violations found during processing.
+pub const IdnaViolations = idna_mod.Violations;
+
+/// Errors reported by IDNA operations.
+pub const IdnaError = idna_mod.Error;
+
+/// IDNA detailed conversion result (text and violations).
+pub const IdnaDetailedResult = idna_mod.DetailedResult;
+
+/// IDNA detailed code point conversion result.
+pub const IdnaCodePointResult = idna_mod.CodePointResult;
+
+/// Convert a domain name to its Unicode form (UTS #46),
+/// allocating the result.
+pub const toUnicodeAlloc = idna_mod.toUnicodeAlloc;
+
+/// Convert a domain name to its ASCII form (UTS #46),
+/// allocating the result.
+pub const toAsciiAlloc = idna_mod.toAsciiAlloc;
+
+/// Convert a domain name to its Unicode form into `buf`.
+pub const toUnicodeInto = idna_mod.toUnicodeInto;
+
+/// Convert a domain name to its ASCII form into `buf`.
+pub const toAsciiInto = idna_mod.toAsciiInto;
+
+/// Convert a domain name to its Unicode form, reporting
+/// every violation found.
+pub const toUnicodeDetailedAlloc = idna_mod.toUnicodeDetailedAlloc;
+
+/// Convert a domain name to its ASCII form, reporting
+/// every violation found.
+pub const toAsciiDetailedAlloc = idna_mod.toAsciiDetailedAlloc;
+
+/// Convert a code point sequence to its Unicode form,
+/// reporting every violation found.
+pub const toUnicodeCodePointsAlloc = idna_mod.toUnicodeCodePointsAlloc;
+
+/// Convert a code point sequence to its ASCII form,
+/// reporting every violation found.
+pub const toAsciiCodePointsAlloc = idna_mod.toAsciiCodePointsAlloc;
+
+/// Validate a domain name, returning every violation
+/// found.
+pub const validateDomain = idna_mod.validateDomain;
+
 /// Returns true when `bytes` is well-formed UTF-8.
 pub const isValidUtf8 = utf8_mod.isValid;
 
@@ -225,4 +276,6 @@ test {
     _ = sentence_mod;
     _ = line_mod;
     _ = collate_mod;
+    _ = idna_mod;
+    _ = punycode_mod;
 }
