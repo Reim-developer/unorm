@@ -133,6 +133,29 @@ fn opFoldFull(allocator: std.mem.Allocator, input: []const u8) usize {
     return out.len + out[0];
 }
 
+fn opLines(_: std.mem.Allocator, input: []const u8) usize {
+    var it = unorm.LineBreakIterator.init(input);
+    var total: usize = 0;
+    while (it.next() catch unreachable) |span| {
+        total += span.end - span.start + 1;
+    }
+    return total;
+}
+
+fn opCaseMap(comptime kind: unorm.CaseKind) fn (std.mem.Allocator, []const u8) usize {
+    return struct {
+        fn run(allocator: std.mem.Allocator, input: []const u8) usize {
+            const out = switch (kind) {
+                .upper => unorm.toUpperAlloc(allocator, input, .strict),
+                .lower => unorm.toLowerAlloc(allocator, input, .strict),
+                .title => unorm.toTitleAlloc(allocator, input, .strict),
+            } catch unreachable;
+            defer allocator.free(out);
+            return out.len + out[0];
+        }
+    }.run;
+}
+
 const Op = struct {
     name: []const u8,
     run: *const fn (std.mem.Allocator, []const u8) usize,
@@ -148,7 +171,11 @@ const ops = [_]Op{
     .{ .name = "isNormalized nfkd", .run = opIsNormalized(.nfkd) },
     .{ .name = "word segments", .run = opWords },
     .{ .name = "sentence segments", .run = opSentences },
+    .{ .name = "line segments", .run = opLines },
     .{ .name = "case fold full", .run = opFoldFull },
+    .{ .name = "case upper", .run = opCaseMap(.upper) },
+    .{ .name = "case lower", .run = opCaseMap(.lower) },
+    .{ .name = "case title", .run = opCaseMap(.title) },
 };
 
 fn measure(io: std.Io, allocator: std.mem.Allocator, op: Op, input: []const u8) struct { mb_per_s: f64, checksum: usize } {
