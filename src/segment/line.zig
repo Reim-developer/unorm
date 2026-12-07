@@ -1,4 +1,4 @@
-//! Line breaking (UAX #14, Unicode 16.0.0, revision 52).
+//! Line breaking (UAX #14, Unicode 18.0.0, revision 57).
 //!
 //! Boundaries are decided by the ordered rules LB1-LB31 (with
 //! LB15a-LB15d, LB19a, LB20a, LB21a, LB21b, LB23a, LB28a,
@@ -355,8 +355,8 @@ const LineRules = struct {
         if (pc == .wj or cc == .wj) return false;
         // LB12: no break after GL.
         if (pc == .gl) return false;
-        // LB12a: no break before GL except after SP, BA, HY.
-        if (cc == .gl and pc != .ba and pc != .hy) return false;
+        // LB12a: no break before GL except after SP, HY, HH.
+        if (cc == .gl and pc != .hy and pc != .hh) return false;
         // LB13: no break before CL, CP, EX, IS, SY.
         if (cc == .cl or cc == .cp or cc == .ex or cc == .is or
             cc == .sy) return false;
@@ -401,9 +401,9 @@ const LineRules = struct {
         }
         // LB20: break before and after unresolved CB.
         if (pc == .cb or cc == .cb) return true;
-        // LB20a: no break after a word-initial hyphen (HY or
-        // U+2010) before AL.
-        if ((pc == .hy or pe.info.info.cp == 0x2010) and cc == .al) {
+        // LB20a: no break after a word-initial hyphen
+        // (HY or HH) before AL or HL.
+        if ((pc == .hy or pc == .hh) and (cc == .al or cc == .hl)) {
             const before = try prevUnit(input, pe.info.info.start);
             if (before == null) return false;
             switch (before.?.class) {
@@ -411,12 +411,11 @@ const LineRules = struct {
                 else => {},
             }
         }
-        // LB21: no break before BA, HY, NS, or after BB.
-        if (cc == .ba or cc == .hy or cc == .ns or pc == .bb) return false;
-        // LB21a: no break after Hebrew letter + hyphen before
-        // a non-Hebrew letter; the BA form excludes East Asian
-        // break-after characters.
-        if ((pc == .hy or (pc == .ba and !pe.east_asian)) and cc != .hl) {
+        // LB21: no break before BA, HH, HY, NS, or after BB.
+        if (cc == .ba or cc == .hh or cc == .hy or cc == .ns or pc == .bb) return false;
+        // LB21a: no break after Hebrew letter + hyphen
+        // (HY or HH) before a non-Hebrew letter.
+        if ((pc == .hy or pc == .hh) and cc != .hl) {
             if (try prevUnit(input, pe.info.info.start)) |before| {
                 if (before.class == .hl) return false;
             }
