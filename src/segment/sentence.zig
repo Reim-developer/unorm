@@ -1,7 +1,7 @@
 //! Sentence boundaries (UAX #29 Section 5.1.1).
 //!
 //! Boundaries are decided by the ordered rules SB1-SB998
-//! (Unicode 16.0.0, revision 45) applied at each code point
+//! (Unicode 18.0.0, revision 49) applied at each code point
 //! boundary, with the Ignore rule SB5 implemented by its
 //! replacement form (UAX #29 Section 6.2) through the shared
 //! significant-code-point scanner.

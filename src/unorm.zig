@@ -12,7 +12,7 @@
 //! (UTS #10) over the DUCET. IDNA processing implements
 //! UTS #46 with the IDNA2008 validity criteria. All data
 //! is generated at build time from the pinned Unicode
-//! Character Database 16.0.0.
+//! Character Database 18.0.0.
 //!
 //! Quick start:
 //!
@@ -40,7 +40,7 @@ const idna_mod = @import("idna/idna.zig");
 const punycode_mod = @import("idna/punycode.zig");
 
 /// The pinned Unicode version of the generated data tables.
-pub const unicode_version = "16.0.0";
+pub const unicode_version = "18.0.0";
 
 /// Normalization forms (UAX #15).
 pub const Form = normalize_mod.Form;

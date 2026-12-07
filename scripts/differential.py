@@ -6,7 +6,7 @@ restricted to code points assigned in Unicode 15.0.0, for which
 canonical/compatibility decomposition mappings and case folding
 mappings are stable across Unicode versions (Unicode stability
 policy), so expected values remain valid for the pinned Unicode
-16.0.0 tables.
+18.0.0 tables.
 
 Output format, one case per line, fields separated by ';':
   input ; nfc ; nfd ; nfkc ; nfkd ; casefold ; upper ; lower ; title_cp

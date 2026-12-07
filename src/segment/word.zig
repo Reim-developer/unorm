@@ -1,7 +1,7 @@
 //! Word boundaries (UAX #29 Section 4.1.1).
 //!
 //! Boundaries are decided by the ordered rules WB1-WB999
-//! (Unicode 16.0.0, revision 45) applied at each code point
+//! (Unicode 18.0.0, revision 49) applied at each code point
 //! boundary, with the Ignore rule WB4 implemented by its
 //! replacement form (UAX #29 Section 6.2) through the shared
 //! significant-code-point scanner.

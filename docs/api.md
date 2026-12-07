@@ -1,6 +1,6 @@
 # unorm API reference
 
-Version 0.3.0. Unicode data: 16.0.0. All functions operate on
+Version 0.4.0. Unicode data: 18.0.0. All functions operate on
 UTF-8 byte slices. Unless stated otherwise, functions do not
 allocate except through an explicit allocator parameter, and do
 not panic on any input.
@@ -349,7 +349,7 @@ Full mappings write the mapped sequence into `buf` and
 return it; code points without a mapping map to
 themselves. `max_upper_len`, `max_lower_len`, and
 `max_title_len` are the maximum full-mapping lengths
-(3, 2, and 3 for Unicode 16.0.0). `lowerCp` is
+(3, 2, and 3 for Unicode 18.0.0). `lowerCp` is
 context-free: U+03A3 maps to U+03C3; the Final_Sigma
 rule applies only to the string operations. Simple
 mappings map one code point to one.
@@ -388,7 +388,7 @@ context and ignores `max_pending_cps`.
 ## Segmentation
 
 Segmentation implements the default boundary rules of
-Unicode Standard Annex #29 for Unicode 16.0.0 (word
+Unicode Standard Annex #29 for Unicode 18.0.0 (word
 boundaries, section 4; sentence boundaries, section 5)
 and the line-breaking rules of Unicode Standard Annex
 #14. Tailoring parameters are not provided. Grapheme
@@ -437,14 +437,19 @@ while (try lines.next()) |span| {
 
 Collation implements the Unicode Collation Algorithm
 (Unicode Technical Standard #10) over the Default Unicode
-Collation Element Table (DUCET) for Unicode 16.0.0.
+Collation Element Table (DUCET) for Unicode 18.0.0.
 Comparison is invariant under canonical equivalence:
 inputs are converted to NFD before collation elements are
 generated. Contractions are matched with the discontiguous
 extension of UTS #10 S2.1; unassigned and CJK code points
 receive the implicit weights of UTS #10 section 10.1.3,
-including the Tangut, Nushu, and Khitan ranges and the
-core-Han/other-Han split. Collation requires the
+including the Tangut, Tangut Components, Nushu, Khitan
+Small Script, Jurchen, and Seal ranges and the
+core-Han/other-Han split. U+FFFE carries the lowest
+primary weight 0200, is not variable, and takes the
+minimal identical weight; it separates segments for
+backwards secondary comparison (UTS #10 section
+10.1.5). Collation requires the
 `collation` build option.
 
 ### `CollationOptions`
@@ -734,7 +739,7 @@ and non-CONTEXTO codes still match.
 
 ## Stability
 
-Version 0.3.0. The API may change in 0.x releases; changes are
+Version 0.4.0. The API may change in 0.x releases; changes are
 recorded in the changelog. Unicode data updates follow Unicode
 version releases and do not change mappings for previously
 assigned code points (Unicode stability policy).
