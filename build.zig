@@ -85,6 +85,9 @@ pub fn build(b: *std.Build) void {
     tests.root_module.addAnonymousImport("SentenceBreakTest.txt", .{
         .root_source_file = b.path("data/conformance/SentenceBreakTest.txt"),
     });
+    tests.root_module.addAnonymousImport("LineBreakTest.txt", .{
+        .root_source_file = b.path("data/conformance/LineBreakTest.txt"),
+    });
     tests.root_module.addAnonymousImport("differential.txt", .{
         .root_source_file = b.path("tests/data/differential.txt"),
     });

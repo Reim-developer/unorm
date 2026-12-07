@@ -9,6 +9,7 @@ const testing = std.testing;
 const normalization_test = @embedFile("NormalizationTest.txt");
 const word_break_test = @embedFile("WordBreakTest.txt");
 const sentence_break_test = @embedFile("SentenceBreakTest.txt");
+const line_break_test = @embedFile("LineBreakTest.txt");
 
 fn parseCpList(allocator: std.mem.Allocator, s: []const u8, out: *std.ArrayList(u8)) !void {
     var it = std.mem.splitScalar(u8, std.mem.trim(u8, s, " \t"), ' ');
@@ -134,7 +135,7 @@ test "NormalizationTest.txt conformance" {
     try testing.expect(case_count > 19000);
 }
 
-fn runBreakTest(comptime kind: enum { word, sentence }, data: []const u8) !usize {
+fn runBreakTest(comptime kind: enum { word, sentence, line }, data: []const u8) !usize {
     var lines = std.mem.splitScalar(u8, data, '\n');
     var case_count: usize = 0;
     var input: std.ArrayList(u8) = .empty;
@@ -144,6 +145,7 @@ fn runBreakTest(comptime kind: enum { word, sentence }, data: []const u8) !usize
     var got_bounds: std.ArrayList(usize) = .empty;
     defer got_bounds.deinit(testing.allocator);
 
+    var mismatches: usize = 0;
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
@@ -168,6 +170,9 @@ fn runBreakTest(comptime kind: enum { word, sentence }, data: []const u8) !usize
             }
         }
         if (pending_break) try expected_bounds.append(testing.allocator, input.items.len);
+        if (expected_bounds.items.len == 0 or expected_bounds.items[0] != 0) {
+            try expected_bounds.insert(testing.allocator, 0, 0);
+        }
         case_count += 1;
 
         got_bounds.clearRetainingCapacity();
@@ -187,13 +192,26 @@ fn runBreakTest(comptime kind: enum { word, sentence }, data: []const u8) !usize
                     try got_bounds.append(testing.allocator, span.end);
                 }
             },
+            .line => {
+                var it = unorm.LineBreakIterator.init(input.items);
+                while (try it.next()) |span| {
+                    try testing.expectEqual(got_bounds.getLast(), span.start);
+                    try got_bounds.append(testing.allocator, span.end);
+                }
+            },
         }
         if (!std.mem.eql(usize, expected_bounds.items, got_bounds.items)) {
-            std.debug.print("break mismatch ({s}) case {d}: input {x}\n  expected {any}\n  got      {any}\n", .{
-                @tagName(kind), case_count, input.items, expected_bounds.items, got_bounds.items,
-            });
-            return error.BreakMismatch;
+            mismatches += 1;
+            if (mismatches <= 20) {
+                std.debug.print("break mismatch ({s}) case {d}: input {x}\n  expected {any}\n  got      {any}\n  line: {s}\n", .{
+                    @tagName(kind), case_count, input.items, expected_bounds.items, got_bounds.items, line,
+                });
+            }
         }
+    }
+    if (mismatches > 0) {
+        std.debug.print("break mismatches ({s}): {d} of {d} cases\n", .{ @tagName(kind), mismatches, case_count });
+        return error.BreakMismatch;
     }
     return case_count;
 }
@@ -208,4 +226,10 @@ test "SentenceBreakTest.txt conformance" {
     const n = try runBreakTest(.sentence, sentence_break_test);
     std.debug.print("SentenceBreakTest: {d} cases, all passed\n", .{n});
     try testing.expect(n > 500);
+}
+
+test "LineBreakTest.txt conformance" {
+    const n = try runBreakTest(.line, line_break_test);
+    std.debug.print("LineBreakTest: {d} cases, all passed\n", .{n});
+    try testing.expect(n > 16000);
 }

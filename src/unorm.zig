@@ -28,6 +28,7 @@ const mapping_mod = @import("fold/mapping.zig");
 const segment_shell = @import("segment/shell.zig");
 const word_mod = @import("segment/word.zig");
 const sentence_mod = @import("segment/sentence.zig");
+const line_mod = @import("segment/line.zig");
 
 /// The pinned Unicode version of the generated data tables.
 pub const unicode_version = "16.0.0";
@@ -98,6 +99,10 @@ pub const WordIterator = word_mod.WordIterator;
 
 /// Iterator over UAX #29 sentence segments.
 pub const SentenceIterator = sentence_mod.SentenceIterator;
+
+/// Iterator over line segments (UAX #14 line break
+/// opportunities).
+pub const LineBreakIterator = line_mod.LineBreakIterator;
 
 /// True when the segment is word-like (letters, numbers, or
 /// Katakana), as opposed to whitespace or punctuation.
