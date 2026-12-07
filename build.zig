@@ -109,6 +109,8 @@ pub fn build(b: *std.Build) void {
         "filename_canonical",
         "search_key",
         "word_count",
+        "line_wrap",
+        "case_mapping",
     };
     for (example_names) |name| {
         const exe = b.addExecutable(.{
