@@ -4,10 +4,12 @@
 //! Normalization implements UAX #15 for all four forms (NFC,
 //! NFD, NFKC, NFKD) with a streaming engine whose output is
 //! invariant under input chunking. Case folding implements the
-//! full and simple mappings of CaseFolding.txt. Segmentation
-//! implements UAX #29 word and sentence boundaries. All data is
-//! generated at build time from the pinned Unicode Character
-//! Database 16.0.0.
+//! full and simple mappings of CaseFolding.txt; case mapping
+//! implements uppercase, lowercase (with Final_Sigma), and
+//! titlecase conversion. Segmentation implements UAX #29 word
+//! and sentence boundaries and UAX #14 line breaking. All data
+//! is generated at build time from the pinned Unicode
+//! Character Database 16.0.0.
 //!
 //! Quick start:
 //!
@@ -24,6 +26,7 @@ const normalize_mod = @import("normalize/normalize.zig");
 const streaming_mod = @import("normalize/streaming.zig");
 const quick_check_mod = @import("normalize/quick_check.zig");
 const casefold_mod = @import("fold/casefold.zig");
+const case_mapping_mod = @import("fold/case_mapping.zig");
 const mapping_mod = @import("fold/mapping.zig");
 const segment_shell = @import("segment/shell.zig");
 const word_mod = @import("segment/word.zig");
@@ -91,6 +94,44 @@ pub const foldSimpleCp = casefold_mod.foldSimpleCp;
 /// Streaming full case folder.
 pub const CaseFolder = casefold_mod.CaseFolder;
 
+/// Case mapping kinds (upper, lower, title).
+pub const CaseKind = case_mapping_mod.CaseKind;
+
+/// Uppercase `input`, allocating the result.
+pub const toUpperAlloc = case_mapping_mod.toUpperAlloc;
+
+/// Lowercase `input` (with the Final_Sigma rule),
+/// allocating the result.
+pub const toLowerAlloc = case_mapping_mod.toLowerAlloc;
+
+/// Titlecase `input`, allocating the result.
+pub const toTitleAlloc = case_mapping_mod.toTitleAlloc;
+
+/// Full uppercase mapping of one code point into `buf`.
+pub const upperCp = case_mapping_mod.upperCp;
+
+/// Full lowercase mapping of one code point into `buf`
+/// (context-free; Final_Sigma applies only to strings).
+pub const lowerCp = case_mapping_mod.lowerCp;
+
+/// Full titlecase mapping of one code point into `buf`.
+pub const titleCp = case_mapping_mod.titleCp;
+
+/// Simple uppercase mapping of one code point.
+pub const upperSimpleCp = case_mapping_mod.upperSimpleCp;
+
+/// Simple lowercase mapping of one code point.
+pub const lowerSimpleCp = case_mapping_mod.lowerSimpleCp;
+
+/// Simple titlecase mapping of one code point.
+pub const titleSimpleCp = case_mapping_mod.titleSimpleCp;
+
+/// Options for the streaming case mapper.
+pub const CaseMapperOptions = case_mapping_mod.CaseMapperOptions;
+
+/// Streaming case mapper for one mapping kind.
+pub const CaseMapper = case_mapping_mod.CaseMapper;
+
 /// A byte span of segmented input.
 pub const Span = segment_shell.Span;
 
@@ -118,8 +159,10 @@ test {
     _ = streaming_mod;
     _ = quick_check_mod;
     _ = casefold_mod;
+    _ = case_mapping_mod;
     _ = mapping_mod;
     _ = segment_shell;
     _ = word_mod;
     _ = sentence_mod;
+    _ = line_mod;
 }
