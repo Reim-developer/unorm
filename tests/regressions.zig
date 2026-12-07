@@ -7,4 +7,5 @@ test {
     _ = @import("regressions/002_StreamingDecomposedFormComposition.zig");
     _ = @import("regressions/003_WordLookaheadIllFormedMasking.zig");
     _ = @import("regressions/004_NormalizeIntoRuntimePolicy.zig");
+    _ = @import("regressions/005_SpanBeforeIllFormedAfterNewline.zig");
 }

@@ -1,4 +1,10 @@
 //! Sentence boundaries (UAX #29 Section 5.1.1).
+//!
+//! Boundaries are decided by the ordered rules SB1-SB998
+//! (Unicode 16.0.0, revision 45) applied at each code point
+//! boundary, with the Ignore rule SB5 implemented by its
+//! replacement form (UAX #29 Section 6.2) through the shared
+//! significant-code-point scanner.
 
 const std = @import("std");
 const shell = @import("shell.zig");
@@ -8,11 +14,13 @@ const build_options = @import("build_options");
 const Error = shell.Error;
 const Span = shell.Span;
 const CpInfo = shell.CpInfo;
-const decodeAt = shell.decodeAt;
-const prevCp = shell.prevCp;
-const requireEnabled = shell.requireEnabled;
 
 const SbClass = ud.SbClass;
+
+const SbInfo = struct {
+    info: CpInfo,
+    class: SbClass,
+};
 
 fn sbIgnored(class: SbClass) bool {
     return class == .extend or class == .format;
@@ -26,155 +34,137 @@ fn sbSaTerm(class: SbClass) bool {
     return class == .sterm or class == .aterm;
 }
 
-const SbInfo = struct {
-    info: CpInfo,
-    class: SbClass,
-};
+const SentenceRules = struct {
+    pub const Info = SbInfo;
 
-fn sbInfo(input: []const u8, pos: usize) Error!SbInfo {
-    const info = try decodeAt(input, pos);
-    return .{ .info = info, .class = ud.sbClass(info.cp) };
-}
-
-fn sbPrev(input: []const u8, pos: usize) Error!?SbInfo {
-    const back = (try prevCp(input, pos)) orelse return null;
-    return .{ .info = back, .class = ud.sbClass(back.cp) };
-}
-
-fn sbPrevSignificant(input: []const u8, pos: usize) Error!?SbInfo {
-    var j = pos;
-    while (true) {
-        const cp = (try sbPrev(input, j)) orelse return null;
-        if (!sbIgnored(cp.class)) return cp;
-        if (cp.info.start == 0) return cp;
-        const before = (try sbPrev(input, cp.info.start)) orelse return cp;
-        if (sbParaSep(before.class)) return cp;
-        j = cp.info.start;
+    pub fn infoAt(input: []const u8, pos: usize) Error!Info {
+        const info = try shell.decodeAt(input, pos);
+        return .{ .info = info, .class = ud.sbClass(info.cp) };
     }
-}
 
-/// Scan back over Close* from `pos`; return the first significant
-/// code point that is not Close.
-fn sbScanBackClose(input: []const u8, pos: usize) Error!?SbInfo {
-    var p = (try sbPrevSignificant(input, pos)) orelse return null;
-    while (p.class == .close) {
-        p = (try sbPrevSignificant(input, p.info.start)) orelse return null;
+    pub fn prevInfo(input: []const u8, pos: usize) Error!?Info {
+        const back = (try shell.prevCp(input, pos)) orelse return null;
+        return .{ .info = back, .class = ud.sbClass(back.cp) };
     }
-    return p;
-}
 
-/// Scan back over Close* Sp* from `pos` (Sp run first, then Close
-/// run, reading backward); return the first significant code
-/// point before both runs.
-fn sbScanBackCloseSp(input: []const u8, pos: usize) Error!?SbInfo {
-    var p = (try sbPrevSignificant(input, pos)) orelse return null;
-    while (p.class == .sp) {
-        p = (try sbPrevSignificant(input, p.info.start)) orelse return null;
+    pub fn isIgnored(info: Info) bool {
+        return sbIgnored(info.class);
     }
-    while (p.class == .close) {
-        p = (try sbPrevSignificant(input, p.info.start)) orelse return null;
+
+    pub fn isException(info: Info) bool {
+        return sbParaSep(info.class);
     }
-    return p;
-}
 
-fn sbBreakAt(input: []const u8, pos: usize) Error!bool {
-    const curr = try sbInfo(input, pos);
-    const prev_raw = (try sbPrev(input, pos)).?;
+    pub fn breakAt(cursor: *shell.Cursor(SentenceRules)) Error!bool {
+        const input = cursor.input;
+        const pos = cursor.pos;
+        const prev_raw = (try cursor.prev()).?;
 
-    // SB3: CR × LF.
-    if (prev_raw.class == .cr and curr.class == .lf) return false;
-    // SB4: break after paragraph separators.
-    if (sbParaSep(prev_raw.class)) return true;
-    // SB5 (replacement): no break before Extend/Format.
-    if (sbIgnored(curr.class)) return false;
+        // SB4 for Sep and LF is decided by the preceding code
+        // point alone; the boundary code point is decoded only
+        // when a rule needs it.
+        if (prev_raw.class == .sep or prev_raw.class == .lf) return true;
+        const curr = try cursor.curr();
+        // SB3: CR × LF.
+        if (prev_raw.class == .cr and curr.class == .lf) return false;
+        // SB4: break after paragraph separators.
+        if (prev_raw.class == .cr) return true;
+        // SB5 (replacement): no break before Extend/Format.
+        if (sbIgnored(curr.class)) return false;
 
-    const p = (try sbPrevSignificant(input, pos)) orelse return true;
-    const cc = curr.class;
+        const p = (try SentenceScanner.prevSignificant(input, pos)) orelse return true;
+        const cc = curr.class;
 
-    // SB6: ATerm × Numeric.
-    if (p.class == .aterm and cc == .numeric) return false;
-    // SB7: (Upper | Lower) ATerm × Upper.
-    if (p.class == .aterm and cc == .upper) {
-        if (try sbPrevSignificant(input, p.info.start)) |p2| {
-            if (p2.class == .upper or p2.class == .lower) return false;
-        }
-    }
-    // SB8: ATerm Close* Sp* × (¬(OLetter | Upper | Lower |
-    // ParaSep | SATerm))* Lower.
-    if (try sbScanBackCloseSp(input, pos)) |before| {
-        if (before.class == .aterm) {
-            var j = pos;
-            while (j < input.len) {
-                const fwd = try sbInfo(input, j);
-                if (sbIgnored(fwd.class)) {
-                    j = fwd.info.end;
-                    continue;
-                }
-                if (fwd.class == .lower) return false;
-                if (fwd.class == .oletter or fwd.class == .upper or
-                    sbParaSep(fwd.class) or sbSaTerm(fwd.class)) break;
-                j = fwd.info.end;
+        // SB6: ATerm × Numeric.
+        if (p.class == .aterm and cc == .numeric) return false;
+        // SB7: (Upper | Lower) ATerm × Upper.
+        if (p.class == .aterm and cc == .upper) {
+            if (try SentenceScanner.prevSignificant(input, p.info.start)) |p2| {
+                if (p2.class == .upper or p2.class == .lower) return false;
             }
         }
-    }
-    // SB8a: SATerm Close* Sp* × (SContinue | SATerm).
-    if (cc == .scontinue or sbSaTerm(cc)) {
-        if (try sbScanBackCloseSp(input, pos)) |before| {
-            if (sbSaTerm(before.class)) return false;
+        // SB8: ATerm Close* Sp* × (¬(OLetter | Upper | Lower |
+        // ParaSep | SATerm))* Lower.
+        if (try scanBackCloseSp(input, pos)) |before| {
+            if (before.class == .aterm) {
+                var j = pos;
+                while (j < input.len) {
+                    const fwd = try SentenceRules.infoAt(input, j);
+                    if (sbIgnored(fwd.class)) {
+                        j = fwd.info.end;
+                        continue;
+                    }
+                    if (fwd.class == .lower) return false;
+                    if (fwd.class == .oletter or fwd.class == .upper or
+                        sbParaSep(fwd.class) or sbSaTerm(fwd.class)) break;
+                    j = fwd.info.end;
+                }
+            }
         }
-    }
-    // SB9: SATerm Close* × (Close | Sp | ParaSep).
-    if (cc == .close or cc == .sp or sbParaSep(cc)) {
-        if (try sbScanBackClose(input, pos)) |before| {
-            if (sbSaTerm(before.class)) return false;
+        // SB8a: SATerm Close* Sp* × (SContinue | SATerm).
+        if (cc == .scontinue or sbSaTerm(cc)) {
+            if (try scanBackCloseSp(input, pos)) |before| {
+                if (sbSaTerm(before.class)) return false;
+            }
         }
-    }
-    // SB10: SATerm Close* Sp* × (Sp | ParaSep).
-    if (cc == .sp or sbParaSep(cc)) {
-        if (try sbScanBackCloseSp(input, pos)) |before| {
-            if (sbSaTerm(before.class)) return false;
+        // SB9: SATerm Close* × (Close | Sp | ParaSep).
+        if (cc == .close or cc == .sp or sbParaSep(cc)) {
+            if (try scanBackClose(input, pos)) |before| {
+                if (sbSaTerm(before.class)) return false;
+            }
         }
-    }
-    // SB11: SATerm Close* Sp* ParaSep? ÷.
-    {
-        var q = p;
-        if (sbParaSep(q.class)) {
-            q = (try sbPrevSignificant(input, q.info.start)) orelse return false;
+        // SB10: SATerm Close* Sp* × (Sp | ParaSep).
+        if (cc == .sp or sbParaSep(cc)) {
+            if (try scanBackCloseSp(input, pos)) |before| {
+                if (sbSaTerm(before.class)) return false;
+            }
         }
-        while (q.class == .sp) {
-            q = (try sbPrevSignificant(input, q.info.start)) orelse return false;
+        // SB11: SATerm Close* Sp* ParaSep? ÷.
+        {
+            var q = p;
+            if (sbParaSep(q.class)) {
+                q = (try SentenceScanner.prevSignificant(input, q.info.start)) orelse return false;
+            }
+            while (q.class == .sp) {
+                q = (try SentenceScanner.prevSignificant(input, q.info.start)) orelse return false;
+            }
+            while (q.class == .close) {
+                q = (try SentenceScanner.prevSignificant(input, q.info.start)) orelse return false;
+            }
+            if (sbSaTerm(q.class)) return true;
         }
-        while (q.class == .close) {
-            q = (try sbPrevSignificant(input, q.info.start)) orelse return false;
-        }
-        if (sbSaTerm(q.class)) return true;
-    }
-    // SB998: otherwise, do not break.
-    return false;
-}
-
-const EnabledSentenceIterator = struct {
-    input: []const u8,
-    pos: usize = 0,
-
-    /// Create an iterator over `input`.
-    pub fn init(input: []const u8) EnabledSentenceIterator {
-        requireEnabled();
-        return .{ .input = input };
-    }
-
-    /// Next segment, or null at end of input.
-    pub fn next(self: *EnabledSentenceIterator) Error!?Span {
-        if (self.pos >= self.input.len) return null;
-        const start = self.pos;
-        self.pos = (try decodeAt(self.input, self.pos)).end;
-        while (self.pos < self.input.len) {
-            if (try sbBreakAt(self.input, self.pos)) break;
-            self.pos = (try decodeAt(self.input, self.pos)).end;
-        }
-        return .{ .start = start, .end = self.pos };
+        // SB998: otherwise, do not break.
+        return false;
     }
 };
+
+const SentenceScanner = shell.Scanner(SentenceRules);
+
+/// Scan back over Close* from `pos`; return the first
+/// significant code point that is not Close.
+fn scanBackClose(input: []const u8, pos: usize) Error!?SbInfo {
+    var p = (try SentenceScanner.prevSignificant(input, pos)) orelse return null;
+    while (p.class == .close) {
+        p = (try SentenceScanner.prevSignificant(input, p.info.start)) orelse return null;
+    }
+    return p;
+}
+
+/// Scan back over Close* Sp* from `pos` (Sp run first, then
+/// Close run, reading backward); return the first significant
+/// code point before both runs.
+fn scanBackCloseSp(input: []const u8, pos: usize) Error!?SbInfo {
+    var p = (try SentenceScanner.prevSignificant(input, pos)) orelse return null;
+    while (p.class == .sp) {
+        p = (try SentenceScanner.prevSignificant(input, p.info.start)) orelse return null;
+    }
+    while (p.class == .close) {
+        p = (try SentenceScanner.prevSignificant(input, p.info.start)) orelse return null;
+    }
+    return p;
+}
+
+const EnabledSentenceIterator = shell.BreakIterator(SentenceRules);
 
 /// Iterator over sentence segments (UAX #29 sentence
 /// boundaries). When the segmentation build option is false,
