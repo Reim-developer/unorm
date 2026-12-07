@@ -24,6 +24,7 @@ const normalize_mod = @import("normalize/normalize.zig");
 const streaming_mod = @import("normalize/streaming.zig");
 const quick_check_mod = @import("normalize/quick_check.zig");
 const casefold_mod = @import("fold/casefold.zig");
+const mapping_mod = @import("fold/mapping.zig");
 const segment_shell = @import("segment/shell.zig");
 const word_mod = @import("segment/word.zig");
 const sentence_mod = @import("segment/sentence.zig");
@@ -100,6 +101,7 @@ test {
     _ = streaming_mod;
     _ = quick_check_mod;
     _ = casefold_mod;
+    _ = mapping_mod;
     _ = segment_shell;
     _ = word_mod;
     _ = sentence_mod;
