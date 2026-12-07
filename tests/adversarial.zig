@@ -6,6 +6,27 @@ const std = @import("std");
 const unorm = @import("unorm");
 const testing = std.testing;
 
+test "runtime form dispatch agrees with compile-time forms" {
+    const input = "cafe\u{0301} \u{212B} \u{AC01} \u{FB03}";
+    const forms = [_]unorm.Form{ .nfc, .nfd, .nfkc, .nfkd };
+    for (forms) |form| {
+        const runtime = try unorm.normalizeAllocRuntime(testing.allocator, form, input, .strict);
+        defer testing.allocator.free(runtime);
+        const comptime_result = switch (form) {
+            .nfc => try unorm.normalizeAlloc(testing.allocator, .nfc, input, .strict),
+            .nfd => try unorm.normalizeAlloc(testing.allocator, .nfd, input, .strict),
+            .nfkc => try unorm.normalizeAlloc(testing.allocator, .nfkc, input, .strict),
+            .nfkd => try unorm.normalizeAlloc(testing.allocator, .nfkd, input, .strict),
+        };
+        defer testing.allocator.free(comptime_result);
+        try testing.expectEqualSlices(u8, comptime_result, runtime);
+        try testing.expect(unorm.isNormalizedRuntime(form, runtime));
+        var out: [128]u8 = undefined;
+        const n = try unorm.normalizeIntoRuntime(form, input, &out, .strict);
+        try testing.expectEqualSlices(u8, runtime, out[0..n]);
+    }
+}
+
 test "ill-formed UTF-8: strict policy reports errors" {
     const cases = [_][]const u8{
         "\x80", // lone continuation

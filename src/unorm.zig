@@ -45,14 +45,26 @@ pub const NormalizeError = normalize_mod.Error;
 /// `allocator`. The caller owns the returned slice.
 pub const normalizeAlloc = normalize_mod.normalizeAlloc;
 
+/// Normalize `input` to a runtime-selected `form`, allocating
+/// the result. A compatibility form selected when the package
+/// was built with -Dnfkc=false returns error.FormDisabled.
+pub const normalizeAllocRuntime = normalize_mod.normalizeAllocRuntime;
+
 /// Normalize `input` to `form` into `out`, returning the number
 /// of bytes written. Fails with error.NoSpaceLeft when `out` is
 /// too small.
 pub const normalizeInto = streaming_mod.normalizeInto;
 
+/// Normalize `input` to a runtime-selected `form` into `out`.
+pub const normalizeIntoRuntime = streaming_mod.normalizeIntoRuntime;
+
 /// Returns true when `input` is in normalization form `form`.
 /// Ill-formed UTF-8 input returns false.
 pub const isNormalized = quick_check_mod.isNormalized;
+
+/// Returns true when `input` is in a runtime-selected
+/// normalization form.
+pub const isNormalizedRuntime = quick_check_mod.isNormalizedRuntime;
 
 /// Options for the streaming normalizer.
 pub const NormalizerOptions = streaming_mod.NormalizerOptions;

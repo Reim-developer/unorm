@@ -153,7 +153,7 @@ pub const max_decomp_len = 32;
 /// Write the full decomposition of `cp` for `form` into `buf` and
 /// return the slice. Code points without a decomposition map to
 /// themselves.
-pub fn decompose(form: Form, cp: u21, buf: *[max_decomp_len]u21) []const u21 {
+pub fn decompose(comptime form: Form, cp: u21, buf: *[max_decomp_len]u21) []const u21 {
     if (cp >= s_base and cp < s_base + s_count) {
         const s_index = cp - s_base;
         buf[0] = @intCast(l_base + s_index / n_count);
@@ -163,7 +163,7 @@ pub fn decompose(form: Form, cp: u21, buf: *[max_decomp_len]u21) []const u21 {
         buf[2] = @intCast(t_base + t);
         return buf[0..3];
     }
-    if (form.isCompatibility()) {
+    if (comptime form.isCompatibility()) {
         // Callers guarantee the form is enabled: public entry
         // points reject compatibility forms at compile time
         // when the nfkc build option is false.

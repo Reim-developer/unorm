@@ -27,6 +27,9 @@ pub const Error = error{
     SegmentTooLong,
     /// write or flush was called after the stream was flushed.
     InvalidState,
+    /// A runtime-selected compatibility form was requested but
+    /// the package was built with -Dnfkc=false.
+    FormDisabled,
 };
 
 pub const Entry = struct { cp: u21, ccc: u8 };
@@ -39,7 +42,7 @@ fn entryLessThan(_: void, a: Entry, b: Entry) bool {
 /// to one segment in place, writing the resulting code points to
 /// `out`. A segment is a starter followed by non-starters, or a
 /// leading run of non-starters. Returns the output count.
-pub fn processSegment(form: Form, segment: []Entry, out: []u21) usize {
+pub fn processSegment(comptime form: Form, segment: []Entry, out: []u21) usize {
     // Canonical ordering: stable sort of the non-starter run.
     // segment[0] may be a starter (ccc 0) or a non-starter (leading
     // run). Sort entries after any leading starter; a leading run
@@ -47,7 +50,7 @@ pub fn processSegment(form: Form, segment: []Entry, out: []u21) usize {
     const run_start: usize = if (segment.len > 0 and segment[0].ccc == 0) 1 else 0;
     std.sort.block(Entry, segment[run_start..], {}, entryLessThan);
 
-    if (!form.isComposed()) {
+    if (comptime !form.isComposed()) {
         for (segment, 0..) |e, i| out[i] = e.cp;
         return segment.len;
     }
@@ -168,6 +171,22 @@ pub fn normalizeAlloc(
         }
     }
     return result.toOwnedSlice(allocator);
+}
+
+/// Normalize `input` to `form`, where the form is selected at
+/// runtime. Dispatches to the compile-time-form pipeline.
+pub fn normalizeAllocRuntime(
+    allocator: Allocator,
+    form: Form,
+    input: []const u8,
+    policy: InvalidUtf8Policy,
+) (Error || Allocator.Error)![]u8 {
+    return switch (form) {
+        .nfc => normalizeAlloc(allocator, .nfc, input, policy),
+        .nfd => normalizeAlloc(allocator, .nfd, input, policy),
+        .nfkc => if (comptime build_options.enable_nfkc) normalizeAlloc(allocator, .nfkc, input, policy) else error.FormDisabled,
+        .nfkd => if (comptime build_options.enable_nfkc) normalizeAlloc(allocator, .nfkd, input, policy) else error.FormDisabled,
+    };
 }
 
 /// True when starter `next` merges into `segment` instead of

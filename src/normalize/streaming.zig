@@ -233,3 +233,20 @@ fn normalizeIntoImpl(
     }
     return written;
 }
+
+/// Normalize `input` to `form` into `out`, where the form is
+/// selected at runtime. Dispatches to the compile-time-form
+/// pipeline.
+pub fn normalizeIntoRuntime(
+    form: Form,
+    input: []const u8,
+    out: []u8,
+    policy: InvalidUtf8Policy,
+) (Error || error{NoSpaceLeft})!usize {
+    return switch (form) {
+        .nfc => normalizeInto(.nfc, input, out, policy),
+        .nfd => normalizeInto(.nfd, input, out, policy),
+        .nfkc => if (comptime build_options.enable_nfkc) normalizeInto(.nfkc, input, out, policy) else error.FormDisabled,
+        .nfkd => if (comptime build_options.enable_nfkc) normalizeInto(.nfkd, input, out, policy) else error.FormDisabled,
+    };
+}
