@@ -320,13 +320,13 @@ pub inline fn isLb30bBase(cp: u21) bool {
 // ---------------------------------------------------------------------
 
 /// Maximum length of a full uppercase mapping.
-pub const max_upper_len = tables.max_upper_len;
+pub const max_upper_len = if (build_options.enable_case_mapping) tables.max_upper_len else 0;
 
 /// Maximum length of a full lowercase mapping.
-pub const max_lower_len = tables.max_lower_len;
+pub const max_lower_len = if (build_options.enable_case_mapping) tables.max_lower_len else 0;
 
 /// Maximum length of a full titlecase mapping.
-pub const max_title_len = tables.max_title_len;
+pub const max_title_len = if (build_options.enable_case_mapping) tables.max_title_len else 0;
 
 /// Full uppercase sequence of `cp`, or null when `cp` maps to
 /// itself.
@@ -386,8 +386,17 @@ pub fn titleSimpleValue(cp: u21) ?u21 {
     return pair.mapped;
 }
 
-const cased_table = BoolTable(&tables.cased_stage1, &tables.cased_stage2);
-const case_ignorable_table = BoolTable(&tables.case_ignorable_stage1, &tables.case_ignorable_stage2);
+const empty_stage1: [4352]u16 = @splat(0);
+const empty_stage2: [1][256]u8 = @splat(@splat(0));
+
+const cased_table = BoolTable(
+    if (build_options.enable_case_mapping) &tables.cased_stage1 else &empty_stage1,
+    if (build_options.enable_case_mapping) &tables.cased_stage2 else &empty_stage2,
+);
+const case_ignorable_table = BoolTable(
+    if (build_options.enable_case_mapping) &tables.case_ignorable_stage1 else &empty_stage1,
+    if (build_options.enable_case_mapping) &tables.case_ignorable_stage2 else &empty_stage2,
+);
 
 /// True when `cp` has the Cased property.
 pub inline fn isCased(cp: u21) bool {

@@ -15,11 +15,12 @@ const ascii_fold_full: [128]u21 = blk: {
     var a: [128]u21 = undefined;
     for (0..128) |i| {
         const cp: u21 = @intCast(i);
-        if (ud.foldFullSeq(cp)) |seq| {
-            if (seq.len != 1) @compileError("ASCII fold is not one-to-one");
-            a[i] = seq[0];
-        } else {
-            a[i] = cp;
+        a[i] = cp;
+        if (build_options.enable_case_folding) {
+            if (ud.foldFullSeq(cp)) |seq| {
+                if (seq.len != 1) @compileError("ASCII fold is not one-to-one");
+                a[i] = seq[0];
+            }
         }
     }
     break :blk a;
@@ -30,7 +31,10 @@ const ascii_fold_simple: [128]u21 = blk: {
     var a: [128]u21 = undefined;
     for (0..128) |i| {
         const cp: u21 = @intCast(i);
-        a[i] = ud.foldSimpleValue(cp) orelse cp;
+        a[i] = if (build_options.enable_case_folding)
+            ud.foldSimpleValue(cp) orelse cp
+        else
+            cp;
     }
     break :blk a;
 };

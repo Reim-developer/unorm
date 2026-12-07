@@ -52,16 +52,17 @@ fn asciiMap(comptime kind: CaseKind) [128]u21 {
     var a: [128]u21 = undefined;
     for (0..128) |i| {
         const cp: u21 = @intCast(i);
-        const seq = switch (kind) {
-            .upper => ud.upperSeq(cp),
-            .lower => ud.lowerSeq(cp),
-            .title => ud.titleSeq(cp),
-        };
-        if (seq) |s| {
-            if (s.len != 1) @compileError("ASCII mapping is not one-to-one");
-            a[i] = s[0];
-        } else {
-            a[i] = cp;
+        a[i] = cp;
+        if (build_options.enable_case_mapping) {
+            const seq = switch (kind) {
+                .upper => ud.upperSeq(cp),
+                .lower => ud.lowerSeq(cp),
+                .title => ud.titleSeq(cp),
+            };
+            if (seq) |s| {
+                if (s.len != 1) @compileError("ASCII mapping is not one-to-one");
+                a[i] = s[0];
+            }
         }
     }
     return a;
@@ -74,14 +75,24 @@ const ascii_title: [128]u21 = asciiMap(.title);
 const ascii_cased: [128]bool = blk: {
     @setEvalBranchQuota(100_000);
     var a: [128]bool = undefined;
-    for (0..128) |i| a[i] = ud.isCased(@intCast(i));
+    for (0..128) |i| {
+        a[i] = if (build_options.enable_case_mapping)
+            ud.isCased(@intCast(i))
+        else
+            false;
+    }
     break :blk a;
 };
 
 const ascii_case_ignorable: [128]bool = blk: {
     @setEvalBranchQuota(100_000);
     var a: [128]bool = undefined;
-    for (0..128) |i| a[i] = ud.isCaseIgnorable(@intCast(i));
+    for (0..128) |i| {
+        a[i] = if (build_options.enable_case_mapping)
+            ud.isCaseIgnorable(@intCast(i))
+        else
+            false;
+    }
     break :blk a;
 };
 
