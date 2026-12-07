@@ -5,13 +5,15 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const enable_nfkc = b.option(bool, "nfkc", "Include NFKC/NFKD compatibility tables") orelse true;
-    const enable_segmentation = b.option(bool, "segmentation", "Include UAX #29 word/sentence segmentation") orelse true;
+    const enable_segmentation = b.option(bool, "segmentation", "Include UAX #29 word/sentence and UAX #14 line segmentation") orelse true;
     const enable_case_folding = b.option(bool, "case-folding", "Include case folding tables") orelse true;
+    const enable_case_mapping = b.option(bool, "case-mapping", "Include case mapping tables") orelse true;
 
     const options = b.addOptions();
     options.addOption(bool, "enable_nfkc", enable_nfkc);
     options.addOption(bool, "enable_segmentation", enable_segmentation);
     options.addOption(bool, "enable_case_folding", enable_case_folding);
+    options.addOption(bool, "enable_case_mapping", enable_case_mapping);
 
     // Code generation: UCD data files -> tables.zig.
     const gen = b.addExecutable(.{
@@ -28,6 +30,7 @@ pub fn build(b: *std.Build) void {
     gen_run.addArg(if (enable_nfkc) "--nfkc" else "--no-nfkc");
     gen_run.addArg(if (enable_segmentation) "--segmentation" else "--no-segmentation");
     gen_run.addArg(if (enable_case_folding) "--case-folding" else "--no-case-folding");
+    gen_run.addArg(if (enable_case_mapping) "--case-mapping" else "--no-case-mapping");
 
     const tables_module = b.createModule(.{
         .root_source_file = tables_file,

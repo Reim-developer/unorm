@@ -244,9 +244,23 @@ pub const WbClass = tables.WbClass;
 /// Sentence_Break property values (UAX #29).
 pub const SbClass = tables.SbClass;
 
+/// Line_Break property values after the LB1 default resolutions
+/// of UAX #14 (AI, SG, and XX resolve to AL; CJ to NS; SA to CM
+/// or AL by general category), so the unresolved values do not
+/// occur.
+pub const LbClass = tables.LbClass;
+
+/// East_Asian_Width property values (UAX #11), used by LB30.
+pub const EawClass = tables.EawClass;
+
 const wb_table = ClassTable(WbClass, &tables.wb_stage1, &tables.wb_stage2);
 const sb_table = ClassTable(SbClass, &tables.sb_stage1, &tables.sb_stage2);
+const lb_table = ClassTable(LbClass, &tables.lb_stage1, &tables.lb_stage2);
+const eaw_table = ClassTable(EawClass, &tables.eaw_stage1, &tables.eaw_stage2);
 const ext_pict_table = BoolTable(&tables.ext_pict_stage1, &tables.ext_pict_stage2);
+const initial_quote_table = BoolTable(&tables.initial_quote_stage1, &tables.initial_quote_stage2);
+const final_quote_table = BoolTable(&tables.final_quote_stage1, &tables.final_quote_stage2);
+const lb30b_base_table = BoolTable(&tables.lb30b_base_stage1, &tables.lb30b_base_stage2);
 
 /// Word_Break class of `cp`.
 pub inline fn wbClass(cp: u21) WbClass {
@@ -261,6 +275,118 @@ pub inline fn sbClass(cp: u21) SbClass {
 /// True when `cp` has the Extended_Pictographic property.
 pub inline fn isExtendedPictographic(cp: u21) bool {
     return ext_pict_table.get(cp);
+}
+
+/// Line_Break class of `cp`, with LB1 defaults applied.
+pub inline fn lbClass(cp: u21) LbClass {
+    return lb_table.get(cp);
+}
+
+/// East_Asian_Width class of `cp`.
+pub inline fn eaw(cp: u21) EawClass {
+    return eaw_table.get(cp);
+}
+
+/// True when `cp` is a quotation mark with the Initial_Punctuation
+/// general category (the Pi side of LB15a).
+pub inline fn isInitialQuote(cp: u21) bool {
+    return initial_quote_table.get(cp);
+}
+
+/// True when `cp` is a quotation mark with the Final_Punctuation
+/// general category (the Pf side of LB15b).
+pub inline fn isFinalQuote(cp: u21) bool {
+    return final_quote_table.get(cp);
+}
+
+/// True when `cp` is an unassigned code point with the
+/// Extended_Pictographic property (the second LB30b base form).
+pub inline fn isLb30bBase(cp: u21) bool {
+    return lb30b_base_table.get(cp);
+}
+
+// ---------------------------------------------------------------------
+// Case mapping data
+// ---------------------------------------------------------------------
+
+/// Maximum length of a full uppercase mapping.
+pub const max_upper_len = tables.max_upper_len;
+
+/// Maximum length of a full lowercase mapping.
+pub const max_lower_len = tables.max_lower_len;
+
+/// Maximum length of a full titlecase mapping.
+pub const max_title_len = tables.max_title_len;
+
+/// Full uppercase sequence of `cp`, or null when `cp` maps to
+/// itself.
+pub fn upperSeq(cp: u21) ?[]const u21 {
+    if (comptime !build_options.enable_case_mapping) unreachable;
+    return seqLookup(&tables.upper_full, &tables.upper_full_blob, cp);
+}
+
+/// Full lowercase sequence of `cp`, or null when `cp` maps to
+/// itself. The context-sensitive Final_Sigma rule is not part of
+/// this table; it is applied by the case-mapping engine.
+pub fn lowerSeq(cp: u21) ?[]const u21 {
+    if (comptime !build_options.enable_case_mapping) unreachable;
+    return seqLookup(&tables.lower_full, &tables.lower_full_blob, cp);
+}
+
+/// Full titlecase sequence of `cp`, or null when `cp` maps to
+/// itself.
+pub fn titleSeq(cp: u21) ?[]const u21 {
+    if (comptime !build_options.enable_case_mapping) unreachable;
+    return seqLookup(&tables.title_full, &tables.title_full_blob, cp);
+}
+
+/// Simple uppercase mapping of `cp`, or null when `cp` maps to
+/// itself.
+pub fn upperSimpleValue(cp: u21) ?u21 {
+    if (comptime !build_options.enable_case_mapping) unreachable;
+    const pair = pairLookup(tables.SimpleUpper, &tables.upper_simple, cp, struct {
+        fn keyOf(e: tables.SimpleUpper) u64 {
+            return e.cp;
+        }
+    }.keyOf) orelse return null;
+    return pair.mapped;
+}
+
+/// Simple lowercase mapping of `cp`, or null when `cp` maps to
+/// itself.
+pub fn lowerSimpleValue(cp: u21) ?u21 {
+    if (comptime !build_options.enable_case_mapping) unreachable;
+    const pair = pairLookup(tables.SimpleLower, &tables.lower_simple, cp, struct {
+        fn keyOf(e: tables.SimpleLower) u64 {
+            return e.cp;
+        }
+    }.keyOf) orelse return null;
+    return pair.mapped;
+}
+
+/// Simple titlecase mapping of `cp`, or null when `cp` maps to
+/// itself.
+pub fn titleSimpleValue(cp: u21) ?u21 {
+    if (comptime !build_options.enable_case_mapping) unreachable;
+    const pair = pairLookup(tables.SimpleTitle, &tables.title_simple, cp, struct {
+        fn keyOf(e: tables.SimpleTitle) u64 {
+            return e.cp;
+        }
+    }.keyOf) orelse return null;
+    return pair.mapped;
+}
+
+const cased_table = BoolTable(&tables.cased_stage1, &tables.cased_stage2);
+const case_ignorable_table = BoolTable(&tables.case_ignorable_stage1, &tables.case_ignorable_stage2);
+
+/// True when `cp` has the Cased property.
+pub inline fn isCased(cp: u21) bool {
+    return cased_table.get(cp);
+}
+
+/// True when `cp` has the Case_Ignorable property.
+pub inline fn isCaseIgnorable(cp: u21) bool {
+    return case_ignorable_table.get(cp);
 }
 
 test "hangul decompose and compose" {
@@ -286,4 +412,29 @@ test "table decompose and compose" {
     try t.expectEqual(@as(?u21, null), compose(0x0308, 0x0301));
     try t.expectEqual(@as(u8, 230), ccc(0x0301));
     try t.expectEqual(@as(u8, 0), ccc(0x0041));
+}
+
+test "line break and case mapping tables" {
+    const t = std.testing;
+    try t.expectEqual(LbClass.ba, lbClass(0x0009));
+    try t.expectEqual(LbClass.lf, lbClass(0x000A));
+    try t.expectEqual(LbClass.sp, lbClass(0x0020));
+    // U+0E31 THAI CHARACTER MAI HAN-AKAT: class SA in
+    // LineBreak.txt, resolved to CM by LB1 (general category Mn).
+    try t.expectEqual(LbClass.cm, lbClass(0x0E31));
+    try t.expectEqual(LbClass.al, lbClass(0x0E01));
+    try t.expectEqual(EawClass.w, eaw(0x4E2D));
+    try t.expect(isInitialQuote(0x00AB));
+    try t.expect(isFinalQuote(0x00BB));
+    try t.expect(isLb30bBase(0x1F0FF));
+    try t.expect(!isLb30bBase(0x1F600));
+    try t.expectEqualSlices(u21, &.{ 0x0053, 0x0053 }, upperSeq(0x00DF).?);
+    try t.expectEqualSlices(u21, &.{ 0x0053, 0x0073 }, titleSeq(0x00DF).?);
+    try t.expectEqualSlices(u21, &.{ 0x0069, 0x0307 }, lowerSeq(0x0130).?);
+    try t.expectEqual(@as(?u21, 0x01C5), titleSimpleValue(0x01C6));
+    try t.expectEqual(@as(?u21, 0x01C4), upperSimpleValue(0x01C6));
+    try t.expect(isCased(0x0041));
+    try t.expect(!isCased(0x0030));
+    try t.expect(isCaseIgnorable(0x0027));
+    try t.expect(!isCaseIgnorable(0x0041));
 }
