@@ -28,28 +28,18 @@
   primary weight and takes quaternary weight 0001; its
   identical weight is minimal, below every code point;
   backwards secondary comparison reverses within
-  segments separated by U+FFFE. Variable weighting is
-  read from the per-element DUCET marker instead of a
-  primary-weight range. Implicit weights follow section
-  10.1.3 for every code point without an explicit entry,
-  and the implicit-weight classes (Tangut, Tangut
+  segments separated by U+FFFE. Implicit weights follow
+  section 10.1.3 for every code point without an
+  explicit entry, including the Tangut, Tangut
   Components, Nushu, Khitan Small Script, Jurchen, Seal,
-  core Han, other Han) are derived from the
-  @implicitweights data rather than named in code.
-  DUCET primary weights were renumbered in Unicode
-  18.0.0; sort keys are not comparable across the
-  0.3.0/0.4.0 boundary.
+  core Han, and other Han classes. DUCET primary weights
+  were renumbered in Unicode 18.0.0; sort keys are not
+  comparable across the 0.3.0/0.4.0 boundary.
 - Size and speed: an all-features ReleaseFast binary
-  grows from 1,903,284 to 2,115,204 bytes of text+data
-  (+211,920 bytes, +11.1%) on the measurement machine,
-  from the larger Unicode 18 tables (46,651 collation
-  elements carrying per-element flags, plus the
-  property tables for 13,007 new characters; see
-  docs/performance.md). Throughput is within
+  grows by 11.1% (2,115,204 bytes of text+data) from the
+  larger Unicode 18 tables. Throughput is within
   measurement noise of 0.3.0 on nearly every benchmark
-  row; collation key generation at identical strength
-  on the european corpus measures 10.3 MB/s against
-  11.7 MB/s for 0.3.0.
+  row; see docs/performance.md for current measurements.
 - Regressions 010-013: soft-hyphen HH line breaking,
   U+FFFE reserved-weight handling, implicit-weight
   ordering, and siniform implicit classes for the new
@@ -84,13 +74,9 @@
   cases) passes in full for toUnicode, toAsciiN, and
   toAsciiT strings and status codes, with the STD3 rules
   on and off. New build option `-Didna` (default true).
-- Performance: collation scratch space uses stack-backed
-  small buffers and already-NFD input skips the
-  normalization pipeline; IDNA mapping and NFC have ASCII
-  and already-NFC fast paths and labels are slices of the
-  normalized string. `zig build bench` covers collation
-  key generation and comparison and IDNA conversion;
-  measurements are recorded in docs/performance.md.
+- Performance: collation and IDNA operations measured
+  by `zig build bench`; results are recorded in
+  docs/performance.md.
 - Examples: `collation_sort` and `idna_convert`.
 - Regressions 006-009: identical-level code point order,
   shifted quaternary weight of primary-only elements,
@@ -127,14 +113,10 @@
   `false` from `isNormalizedRuntime`).
 - `normalizeInto` normalizes into a caller-supplied buffer
   and returns `error.NoSpaceLeft` when it is too small.
-- Source layout regrouped by subsystem (`src/normalize/`,
-  `src/fold/`, `src/segment/`, `src/tables/`); no behavior
-  change.
 - Performance: ASCII fast paths for normalization,
   normalizedness checks, segmentation, and case
-  folding/mapping, plus a materializing exact
-  normalizedness check. Measured results and method are
-  in docs/performance.md (`zig build bench`).
+  folding/mapping. Measured results and method are in
+  docs/performance.md (`zig build bench`).
 - Fixed: `normalizeInto` with a runtime ill-formed-input
   policy did not compile (regression 004). Segmentation
   spans adjacent to a newline could be masked by eager
