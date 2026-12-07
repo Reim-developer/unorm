@@ -163,6 +163,27 @@ pub fn Normalizer(comptime form: Form, comptime opts: NormalizerOptions) type {
             var consumed: usize = 0;
             while (consumed < input.len) {
                 if (self.out_len > 0) break; // output buffer full
+                // ASCII fast path: with no open segment and no
+                // partial sequence, an ASCII run normalizes to
+                // itself. Copy all but the last byte; the last
+                // byte opens a segment so following
+                // non-starters can compose with it.
+                if (self.segment_len == 0 and self.utf8_pending_len == 0 and
+                    input[consumed] < 0x80 and written < out.len)
+                {
+                    const run_end = utf8.asciiRunEnd(input, consumed);
+                    const bulk = run_end - 1 - consumed;
+                    const n = @min(bulk, out.len - written);
+                    @memcpy(out[written..][0..n], input[consumed..][0..n]);
+                    written += n;
+                    consumed += n;
+                    if (n == bulk) {
+                        try self.feedByte(input[consumed]);
+                        consumed += 1;
+                        written += self.drainQueue(out[written..]);
+                    }
+                    continue;
+                }
                 try self.feedByte(input[consumed]);
                 consumed += 1;
                 written += self.drainQueue(out[written..]);

@@ -87,90 +87,92 @@ pub fn normalizeAlloc(
     if (comptime form.isCompatibility() and !build_options.enable_nfkc) {
         @compileError("unorm: NFKC/NFKD used but the package was built with -Dnfkc=false");
     }
-    var entries: std.ArrayList(Entry) = .empty;
-    defer entries.deinit(allocator);
+    var result: std.ArrayList(u8) = .empty;
+    errdefer result.deinit(allocator);
+    var segment: std.ArrayList(Entry) = .empty;
+    defer segment.deinit(allocator);
+    var seg_out: std.ArrayList(u21) = .empty;
+    defer seg_out.deinit(allocator);
     var decomp_buf: [ud.max_decomp_len]u21 = undefined;
 
     var i: usize = 0;
     while (i < input.len) {
+        // ASCII fast path: with no open segment, an ASCII run
+        // normalizes to itself. Copy all but the last byte;
+        // the last byte opens a segment so following
+        // non-starters can compose with it.
+        if (segment.items.len == 0 and input[i] < 0x80) {
+            const run_end = utf8.asciiRunEnd(input, i);
+            if (run_end == input.len) {
+                try result.appendSlice(allocator, input[i..run_end]);
+                i = run_end;
+                break;
+            }
+            try result.appendSlice(allocator, input[i .. run_end - 1]);
+            try segment.append(allocator, .{ .cp = input[run_end - 1], .ccc = 0 });
+            i = run_end;
+            continue;
+        }
         switch (utf8.decode(input[i..])) {
             .ok => |ok| {
                 for (ud.decompose(form, ok.cp, &decomp_buf)) |sub| {
-                    try entries.append(allocator, .{ .cp = sub, .ccc = ud.ccc(sub) });
+                    try feedSub(form, allocator, &segment, &seg_out, &result, sub);
                 }
                 i += ok.len;
             },
             .invalid => |subpart| {
                 if (policy == .strict) return error.InvalidUtf8;
-                try entries.append(allocator, .{ .cp = 0xFFFD, .ccc = 0 });
+                try feedSub(form, allocator, &segment, &seg_out, &result, 0xFFFD);
                 i += subpart;
             },
             .incomplete => {
                 if (policy == .strict) return error.InvalidUtf8;
-                try entries.append(allocator, .{ .cp = 0xFFFD, .ccc = 0 });
+                try feedSub(form, allocator, &segment, &seg_out, &result, 0xFFFD);
                 i = input.len;
             },
         }
     }
-
-    // Process segment by segment. A segment is a starter (with
-    // any chain of starters that compose into it, as in Hangul
-    // jamo sequences) followed by non-starters, or a leading run
-    // of non-starters.
-    var result: std.ArrayList(u8) = .empty;
-    errdefer result.deinit(allocator);
-    var seg_out: std.ArrayList(u21) = .empty;
-    defer seg_out.deinit(allocator);
-
-    var seg_start: usize = 0;
-    var seg_starter: ?u21 = null;
-    var seg_has_nonstarter = false;
-    var idx: usize = 0;
-    while (idx <= entries.items.len) : (idx += 1) {
-        var finalize = idx == entries.items.len;
-        if (!finalize and entries.items[idx].ccc == 0 and idx > seg_start) {
-            const next_cp = entries.items[idx].cp;
-            if (seg_starter) |starter| {
-                if (!seg_has_nonstarter) {
-                    if (ud.compose(starter, next_cp)) |composite| {
-                        seg_starter = composite;
-                    } else {
-                        finalize = true;
-                    }
-                } else {
-                    finalize = true;
-                }
-            } else {
-                finalize = true;
-            }
-            if (finalize) {
-                seg_starter = next_cp;
-                seg_has_nonstarter = false;
-            }
-        } else if (!finalize) {
-            if (entries.items[idx].ccc == 0) {
-                seg_starter = entries.items[idx].cp;
-            } else {
-                seg_has_nonstarter = true;
-            }
-        }
-        if (finalize and idx > seg_start) {
-            const segment = entries.items[seg_start..idx];
-            try seg_out.resize(allocator, segment.len);
-            const n = processSegment(form, segment, seg_out.items);
-            for (seg_out.items[0..n]) |cp| {
-                var enc: [4]u8 = undefined;
-                const len = utf8.encode(cp, &enc);
-                try result.appendSlice(allocator, enc[0..len]);
-            }
-            seg_start = idx;
-            if (idx < entries.items.len) {
-                seg_starter = entries.items[idx].cp;
-                seg_has_nonstarter = false;
-            }
-        }
-    }
+    try finalizeSegment(form, allocator, &segment, &seg_out, &result);
     return result.toOwnedSlice(allocator);
+}
+
+fn finalizeSegment(
+    comptime form: Form,
+    allocator: Allocator,
+    segment: *std.ArrayList(Entry),
+    seg_out: *std.ArrayList(u21),
+    result: *std.ArrayList(u8),
+) Allocator.Error!void {
+    if (segment.items.len == 0) return;
+    try seg_out.resize(allocator, segment.items.len);
+    const n = processSegment(form, segment.items, seg_out.items);
+    segment.clearRetainingCapacity();
+    for (seg_out.items[0..n]) |cp| {
+        var enc: [4]u8 = undefined;
+        const len = utf8.encode(cp, &enc);
+        try result.appendSlice(allocator, enc[0..len]);
+    }
+}
+
+fn feedSub(
+    comptime form: Form,
+    allocator: Allocator,
+    segment: *std.ArrayList(Entry),
+    seg_out: *std.ArrayList(u21),
+    result: *std.ArrayList(u8),
+    sub: u21,
+) Allocator.Error!void {
+    const sub_ccc = ud.ccc(sub);
+    if (sub_ccc == 0 and segment.items.len > 0) {
+        if (comptime form.isComposed()) {
+            if (canMergeStarter(segment.items, sub)) {
+                segment.items[0].cp = ud.compose(segment.items[0].cp, sub).?;
+                return;
+            }
+        }
+        try finalizeSegment(form, allocator, segment, seg_out, result);
+    }
+    try segment.append(allocator, .{ .cp = sub, .ccc = sub_ccc });
 }
 
 /// Normalize `input` to `form`, where the form is selected at

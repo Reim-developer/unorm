@@ -23,10 +23,25 @@ pub fn isNormalized(comptime form: Form, input: []const u8) bool {
     var last_ccc: u8 = 0;
     var saw_maybe = false;
     while (i < input.len) {
+        // ASCII bytes are quick-check yes with ccc 0; skip
+        // eight at a time.
+        if (i + 8 <= input.len) {
+            const w = std.mem.readInt(u64, input[i..][0..8], .little);
+            if (w & 0x8080808080808080 == 0) {
+                last_ccc = 0;
+                i += 8;
+                continue;
+            }
+        }
         const ok = switch (utf8.decode(input[i..])) {
             .ok => |ok| ok,
             else => return false,
         };
+        if (ok.cp < 0x80) {
+            last_ccc = 0;
+            i += 1;
+            continue;
+        }
         switch (ud.quickCheck(form, ok.cp)) {
             .no => return false,
             .maybe => saw_maybe = true,
@@ -56,24 +71,30 @@ pub fn isNormalizedRuntime(form: Form, input: []const u8) bool {
 }
 
 /// Exact normalizedness check by segment comparison in
-/// decomposed space. Allocation free; re-scans each segment's
-/// decomposed form. Segments are delimited over decomposed code
-/// points, because decomposition can produce starters that
-/// compose across input code point boundaries.
+/// decomposed space. Segments are delimited over decomposed
+/// code points, because decomposition can produce starters
+/// that compose across input code point boundaries. Short
+/// segments are materialized and processed directly; longer
+/// segments fall back to the allocation-free generator.
 fn isNormalizedExact(comptime form: Form, input: []const u8) bool {
-    // First pass: segment boundaries as decomposed index ranges.
-    var byte_cursor: usize = 0;
-    var seg_start: usize = 0;
+    const Entry = core.Entry;
+    var entries: [256]Entry = undefined;
+    var seg_len: usize = 0;
+    var seg_sub_count: usize = 0;
+    var seg_d_start: usize = 0;
+    var sub_index: usize = 0;
+    var overflow = false;
     var seg_starter: ?u21 = null;
     var seg_has_nonstarter = false;
-    var index: usize = 0;
+    var byte_cursor: usize = 0;
     var byte_pos: usize = 0;
     var decomp_buf: [ud.max_decomp_len]u21 = undefined;
     while (byte_pos < input.len) {
         const ok = utf8.decode(input[byte_pos..]).ok;
         byte_pos += ok.len;
         for (ud.decompose(form, ok.cp, &decomp_buf)) |sub| {
-            if (ud.ccc(sub) == 0 and index > seg_start) {
+            const sub_ccc = ud.ccc(sub);
+            if (sub_ccc == 0 and seg_sub_count > 0) {
                 var merged = false;
                 if (seg_starter) |starter| {
                     if (!seg_has_nonstarter) {
@@ -84,37 +105,68 @@ fn isNormalizedExact(comptime form: Form, input: []const u8) bool {
                     }
                 }
                 if (!merged) {
-                    if (!segmentCompare(form, input, seg_start, index, &byte_cursor)) return false;
-                    seg_start = index;
+                    if (!compareSegment(form, input, entries[0..seg_len], seg_d_start, seg_sub_count, overflow, &byte_cursor)) return false;
+                    seg_len = 0;
+                    seg_sub_count = 0;
+                    seg_d_start = sub_index;
+                    overflow = false;
                     seg_starter = sub;
                     seg_has_nonstarter = false;
                 }
-            } else if (ud.ccc(sub) == 0) {
+            } else if (sub_ccc == 0) {
                 seg_starter = sub;
             } else {
                 seg_has_nonstarter = true;
             }
-            index += 1;
+            if (seg_len < entries.len) {
+                entries[seg_len] = .{ .cp = sub, .ccc = sub_ccc };
+                seg_len += 1;
+            } else {
+                overflow = true;
+            }
+            seg_sub_count += 1;
+            sub_index += 1;
         }
     }
-    if (seg_start < index) {
-        if (!segmentCompare(form, input, seg_start, index, &byte_cursor)) return false;
+    if (seg_sub_count > 0) {
+        if (!compareSegment(form, input, entries[0..seg_len], seg_d_start, seg_sub_count, overflow, &byte_cursor)) return false;
     }
     return byte_cursor == input.len;
 }
 
-/// Compare the normalized form of decomposed segment
-/// [d_start, d_end) against input bytes at `byte_cursor`,
-/// advancing the cursor past the matched bytes.
-fn segmentCompare(comptime form: Form, input: []const u8, d_start: usize, d_end: usize, byte_cursor: *usize) bool {
-    var gen = SegmentNormalizer(form).init(input, d_start, d_end);
-    while (gen.next()) |cp| {
-        var enc: [4]u8 = undefined;
-        const len = utf8.encode(cp, &enc);
-        if (byte_cursor.* + len > input.len) return false;
-        if (!std.mem.eql(u8, input[byte_cursor.*..][0..len], enc[0..len])) return false;
-        byte_cursor.* += len;
+/// Compare the normalized form of one segment against input
+/// bytes at `byte_cursor`, advancing the cursor past the
+/// matched bytes.
+fn compareSegment(
+    comptime form: Form,
+    input: []const u8,
+    entries: []core.Entry,
+    d_start: usize,
+    sub_count: usize,
+    overflow: bool,
+    byte_cursor: *usize,
+) bool {
+    if (!overflow) {
+        var out: [256]u21 = undefined;
+        const n = core.processSegment(form, entries, &out);
+        for (out[0..n]) |cp| {
+            if (!matchCp(input, cp, byte_cursor)) return false;
+        }
+        return true;
     }
+    var gen = SegmentNormalizer(form).init(input, d_start, d_start + sub_count);
+    while (gen.next()) |cp| {
+        if (!matchCp(input, cp, byte_cursor)) return false;
+    }
+    return true;
+}
+
+fn matchCp(input: []const u8, cp: u21, byte_cursor: *usize) bool {
+    var enc: [4]u8 = undefined;
+    const len = utf8.encode(cp, &enc);
+    if (byte_cursor.* + len > input.len) return false;
+    if (!std.mem.eql(u8, input[byte_cursor.*..][0..len], enc[0..len])) return false;
+    byte_cursor.* += len;
     return true;
 }
 

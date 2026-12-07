@@ -97,6 +97,7 @@ const ccc_table = TwoStage(&tables.ccc_stage1, &tables.ccc_stage2);
 
 /// Canonical combining class of a code point (0 for starters).
 pub inline fn ccc(cp: u21) u8 {
+    if (cp < 0x80) return 0;
     return ccc_table.get(cp);
 }
 
@@ -125,6 +126,7 @@ const quick_check_table = TwoStage(&tables.quick_check_stage1, &tables.quick_che
 
 /// Quick-check value of `cp` for `form`.
 pub inline fn quickCheck(form: Form, cp: u21) QuickCheck {
+    if (cp < 0x80) return .yes;
     const shift: u3 = switch (form) {
         .nfc => 0,
         .nfd => 2,
@@ -154,6 +156,10 @@ pub const max_decomp_len = 32;
 /// return the slice. Code points without a decomposition map to
 /// themselves.
 pub fn decompose(comptime form: Form, cp: u21, buf: *[max_decomp_len]u21) []const u21 {
+    if (cp < 0x80) {
+        buf[0] = cp;
+        return buf[0..1];
+    }
     if (cp >= s_base and cp < s_base + s_count) {
         const s_index = cp - s_base;
         buf[0] = @intCast(l_base + s_index / n_count);
@@ -187,6 +193,10 @@ pub fn decompose(comptime form: Form, cp: u21, buf: *[max_decomp_len]u21) []cons
 /// composite, if one exists. Applies Hangul composition
 /// algorithmically and the composition mapping table otherwise.
 pub fn compose(starter: u21, second: u21) ?u21 {
+    // No composition pair has an ASCII second element (the
+    // smallest second element is U+0300; Hangul seconds are
+    // jamo), so ASCII never composes as a second element.
+    if (second < 0x80) return null;
     // Hangul L + V.
     if (starter >= l_base and starter < l_base + l_count and
         second >= v_base and second < v_base + v_count)

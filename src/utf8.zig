@@ -114,6 +114,20 @@ pub fn encode(cp: u21, buf: *[4]u8) u3 {
     return 4;
 }
 
+/// End of the ASCII run starting at `start`: the first index
+/// at or after `start` whose byte is not ASCII, or the slice
+/// length. Scans eight bytes at a time.
+pub fn asciiRunEnd(bytes: []const u8, start: usize) usize {
+    var i = start;
+    while (i + 8 <= bytes.len) {
+        const w = std.mem.readInt(u64, bytes[i..][0..8], .little);
+        if (w & 0x8080808080808080 != 0) break;
+        i += 8;
+    }
+    while (i < bytes.len and bytes[i] < 0x80) i += 1;
+    return i;
+}
+
 /// Encoded length of `cp` in UTF-8.
 pub fn encodedLen(cp: u21) u3 {
     if (cp < 0x80) return 1;
