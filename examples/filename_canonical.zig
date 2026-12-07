@@ -13,7 +13,8 @@ const unorm = @import("unorm");
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
-    var args = init.minimal.args.iterate();
+    var args = try init.minimal.args.iterateAllocator(allocator);
+    defer args.deinit();
     _ = args.skip();
     const name = args.next() orelse "cafe\u{301}.txt";
 

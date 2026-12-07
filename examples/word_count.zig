@@ -12,7 +12,9 @@ const std = @import("std");
 const unorm = @import("unorm");
 
 pub fn main(init: std.process.Init) !void {
-    var args = init.minimal.args.iterate();
+    const allocator = init.gpa;
+    var args = try init.minimal.args.iterateAllocator(allocator);
+    defer args.deinit();
     _ = args.skip();
     const text = args.next() orelse "Hello, world! It's a fine day. Really?";
 

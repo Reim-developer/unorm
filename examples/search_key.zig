@@ -14,7 +14,8 @@ const unorm = @import("unorm");
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
-    var args = init.minimal.args.iterate();
+    var args = try init.minimal.args.iterateAllocator(allocator);
+    defer args.deinit();
     _ = args.skip();
     const text = args.next() orelse "Straße";
 

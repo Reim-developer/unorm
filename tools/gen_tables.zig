@@ -383,7 +383,8 @@ fn emitClassEnum(
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
-    var args = init.minimal.args.iterate();
+    var args = try init.minimal.args.iterateAllocator(allocator);
+    defer args.deinit();
     _ = args.next(); // program name
     const ucd_dir = args.next() orelse return error.MissingUcdDir;
     const out_path = args.next() orelse return error.MissingOutput;
