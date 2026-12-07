@@ -183,11 +183,20 @@ const DisabledSentenceIterator = struct {
 
 test "sentence segmentation basics" {
     const t = std.testing;
+    // UAX #29 has no abbreviation dictionary: "Mr." ends a
+    // sentence before the uppercase "Smith" (SB11), while
+    // "e.g. this" continues across the period (SB8).
     const input = "Mr. Smith went home. He slept.";
     var it = SentenceIterator.init(input);
     const s1 = (try it.next()).?;
-    try t.expectEqualStrings("Mr. Smith went home. ", s1.text(input));
+    try t.expectEqualStrings("Mr. ", s1.text(input));
     const s2 = (try it.next()).?;
-    try t.expectEqualStrings("He slept.", s2.text(input));
+    try t.expectEqualStrings("Smith went home. ", s2.text(input));
+    const s3 = (try it.next()).?;
+    try t.expectEqualStrings("He slept.", s3.text(input));
     try t.expect((try it.next()) == null);
+
+    var it2 = SentenceIterator.init("Use e.g. this one. Done.");
+    const t1 = (try it2.next()).?;
+    try t.expectEqualStrings("Use e.g. this one. ", t1.text("Use e.g. this one. Done."));
 }

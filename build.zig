@@ -94,6 +94,16 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(tests);
     test_step.dependOn(&run_tests.step);
 
+    // Unit tests inside src/ run as a test artifact rooted at
+    // the library module; test blocks in a dependency module
+    // are not collected by the tests/all.zig artifact.
+    const unit_tests = b.addTest(.{
+        .name = "unorm-unit-tests",
+        .root_module = unorm_module,
+    });
+    const run_unit_tests = b.addRunArtifact(unit_tests);
+    test_step.dependOn(&run_unit_tests.step);
+
     const examples_step = b.step("examples", "Build and run all examples");
     const example_names = [_][]const u8{
         "filename_canonical",

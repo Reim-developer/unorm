@@ -519,7 +519,8 @@ test "line breaking numbers and quotes" {
     try expectSegments("(12.35)", &.{"(12.35)"});
     try expectSegments("$9.99", &.{"$9.99"});
     try expectSegments("\u{00AB}bonjour\u{00BB}", &.{"\u{00AB}bonjour\u{00BB}"});
-    try expectSegments("\u{00AB} bonjour \u{00BB}", &.{ "\u{00AB} bonjour ", "\u{00BB}" });
+    try expectSegments("\u{00AB} bonjour \u{00BB}", &.{"\u{00AB} bonjour \u{00BB}"});
+    try expectSegments("\u{00AB} bonjour \u{00BB} x", &.{ "\u{00AB} bonjour \u{00BB} ", "x" });
 }
 
 test "line breaking emoji and flags" {

@@ -123,9 +123,39 @@ test "chunk-boundary invariance over NormalizationTest corpus" {
     std.debug.print("chunk invariance: {d} conformance inputs x 4 forms, all splits passed\n", .{case_count});
 }
 
+fn expectMapperEquals(
+    comptime kind: unorm.CaseKind,
+    input: []const u8,
+    expected: []const u8,
+    random: std.Random,
+) !void {
+    var mapper = unorm.CaseMapper(kind, .{}).init();
+    var result: std.ArrayList(u8) = .empty;
+    defer result.deinit(testing.allocator);
+    var out: [8]u8 = undefined;
+    var pos: usize = 0;
+    while (pos < input.len) {
+        const step = random.intRangeAtMost(usize, 1, 5);
+        const end = @min(input.len, pos + step);
+        var chunk = input[pos..end];
+        while (chunk.len > 0) {
+            const r = try mapper.write(chunk, &out, .strict);
+            try result.appendSlice(testing.allocator, out[0..r.written]);
+            chunk = chunk[r.consumed..];
+            if (r.consumed == 0 and r.written == 0) return error.NoProgress;
+        }
+        pos = end;
+    }
+    while (!mapper.isFlushed()) {
+        const n = try mapper.flush(&out, .strict);
+        try result.appendSlice(testing.allocator, out[0..n]);
+    }
+    try testing.expectEqualSlices(u8, expected, result.items);
+}
+
 test "differential agreement with Python unicodedata" {
     var lines = std.mem.splitScalar(u8, differential_data, '\n');
-    var cols: [6]std.ArrayList(u8) = .{ .empty, .empty, .empty, .empty, .empty, .empty };
+    var cols: [9]std.ArrayList(u8) = .{ .empty, .empty, .empty, .empty, .empty, .empty, .empty, .empty, .empty };
     defer for (&cols) |*c| c.deinit(testing.allocator);
     var case_count: usize = 0;
     var rng = std.Random.DefaultPrng.init(0x5EED);
@@ -137,11 +167,11 @@ test "differential agreement with Python unicodedata" {
         var fields = std.mem.splitScalar(u8, line, ';');
         var f: usize = 0;
         while (fields.next()) |field| : (f += 1) {
-            if (f >= 6) break;
+            if (f >= 9) break;
             cols[f].clearRetainingCapacity();
             try parseCpList(field, &cols[f]);
         }
-        if (f < 6) continue;
+        if (f < 9) continue;
         case_count += 1;
         const input = cols[0].items;
 
@@ -196,6 +226,59 @@ test "differential agreement with Python unicodedata" {
         defer testing.allocator.free(refolded);
         try testing.expectEqualSlices(u8, folded, refolded);
 
+        // Case mapping agreement (whole-string upper/lower,
+        // per-code-point titlecase), idempotence, and
+        // streaming chunk invariance.
+        const upper = try unorm.toUpperAlloc(testing.allocator, input, .strict);
+        defer testing.allocator.free(upper);
+        if (!std.mem.eql(u8, cols[6].items, upper)) {
+            std.debug.print("upper mismatch: input={x} expected={x} got={x}\n", .{
+                input, cols[6].items, upper,
+            });
+            return error.UpperMismatch;
+        }
+        const lower = try unorm.toLowerAlloc(testing.allocator, input, .strict);
+        defer testing.allocator.free(lower);
+        if (!std.mem.eql(u8, cols[7].items, lower)) {
+            std.debug.print("lower mismatch: input={x} expected={x} got={x}\n", .{
+                input, cols[7].items, lower,
+            });
+            return error.LowerMismatch;
+        }
+        var title_cps: std.ArrayList(u8) = .empty;
+        defer title_cps.deinit(testing.allocator);
+        {
+            var view = std.unicode.Utf8View.initUnchecked(input);
+            var it = view.iterator();
+            while (it.nextCodepoint()) |cp| {
+                var buf: [3]u21 = undefined;
+                for (unorm.titleCp(cp, &buf)) |mapped| {
+                    var enc: [4]u8 = undefined;
+                    const len = encodeCp(mapped, &enc);
+                    try title_cps.appendSlice(testing.allocator, enc[0..len]);
+                }
+            }
+        }
+        if (!std.mem.eql(u8, cols[8].items, title_cps.items)) {
+            std.debug.print("titleCp mismatch: input={x} expected={x} got={x}\n", .{
+                input, cols[8].items, title_cps.items,
+            });
+            return error.TitleMismatch;
+        }
+        const reupper = try unorm.toUpperAlloc(testing.allocator, upper, .strict);
+        defer testing.allocator.free(reupper);
+        try testing.expectEqualSlices(u8, upper, reupper);
+        const relower = try unorm.toLowerAlloc(testing.allocator, lower, .strict);
+        defer testing.allocator.free(relower);
+        try testing.expectEqualSlices(u8, lower, relower);
+        const title = try unorm.toTitleAlloc(testing.allocator, input, .strict);
+        defer testing.allocator.free(title);
+        const retitle = try unorm.toTitleAlloc(testing.allocator, title, .strict);
+        defer testing.allocator.free(retitle);
+        try testing.expectEqualSlices(u8, title, retitle);
+        try expectMapperEquals(.lower, input, lower, random);
+        try expectMapperEquals(.title, input, title, random);
+
         // Idempotence and cross-form identities.
         const nfc = try unorm.normalizeAlloc(testing.allocator, .nfc, input, .strict);
         defer testing.allocator.free(nfc);
@@ -208,6 +291,6 @@ test "differential agreement with Python unicodedata" {
         defer testing.allocator.free(nfc_of_nfd);
         try testing.expectEqualSlices(u8, nfc, nfc_of_nfd);
     }
-    std.debug.print("differential: {d} cases passed (normalize x4, casefold, streaming splits, properties)\n", .{case_count});
+    std.debug.print("differential: {d} cases passed (normalize x4, casefold, case mapping, streaming splits, properties)\n", .{case_count});
     try testing.expectEqual(@as(usize, 20000), case_count);
 }

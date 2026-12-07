@@ -9,10 +9,18 @@ policy), so expected values remain valid for the pinned Unicode
 16.0.0 tables.
 
 Output format, one case per line, fields separated by ';':
-  input ; nfc ; nfd ; nfkc ; nfkd ; casefold
+  input ; nfc ; nfd ; nfkc ; nfkd ; casefold ; upper ; lower ; title_cp
 Each field is a space-separated list of hex code points.
+upper and lower are whole-string mappings (lower includes the
+Final_Sigma context rule). title_cp is the concatenation of
+per-code-point titlecase mappings, the oracle for the
+per-code-point titlecase API; whole-string titlecase has no
+direct Python oracle because str.title() splits words at
+apostrophes, unlike the Unicode word definition used by
+unorm, so string titlecase is covered by unit tests and
+idempotence instead.
 
-Regenerate: python3 tools/differential.py > tests/data/differential.txt
+Regenerate: python3 scripts/differential.py > tests/data/differential.txt
 """
 
 import random
@@ -34,6 +42,8 @@ def build_pools():
     compat = []
     hangul = []
     foldable = []
+    cased = []
+    greek = []
     for cp in range(0x110000):
         if not assigned(cp):
             continue
@@ -49,12 +59,16 @@ def build_pools():
             compat.append(cp)
         if ch.casefold() != ch:
             foldable.append(cp)
-    return combining, starters, compat, hangul, foldable
+        if ch.lower() != ch or ch.upper() != ch or ch.title() != ch:
+            cased.append(cp)
+        if 0x0370 <= cp <= 0x03FF or cp in (0x0027, 0x2019, 0x0301, 0x0345):
+            greek.append(cp)
+    return combining, starters, compat, hangul, foldable, cased, greek
 
 
 def main():
     rng = random.Random(SEED)
-    combining, starters, compat, hangul, foldable = build_pools()
+    combining, starters, compat, hangul, foldable, cased, greek = build_pools()
     interesting_starters = [cp for cp in starters if unicodedata.decomposition(chr(cp))]
 
     def pick_cp():
@@ -69,6 +83,10 @@ def main():
             return rng.choice(hangul)
         if r < 0.80:
             return rng.choice(foldable)
+        if r < 0.88:
+            return rng.choice(cased)
+        if r < 0.95:
+            return rng.choice(greek)
         return rng.choice(starters)
 
     def fmt(s):
@@ -84,6 +102,9 @@ def main():
             fmt(unicodedata.normalize("NFKC", s)),
             fmt(unicodedata.normalize("NFKD", s)),
             fmt(s.casefold()),
+            fmt(s.upper()),
+            fmt(s.lower()),
+            fmt("".join(ch.title() for ch in s)),
         ]
         print(";".join(fields))
 
