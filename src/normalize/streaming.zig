@@ -170,6 +170,115 @@ pub fn Normalizer(comptime form: Form, comptime opts: NormalizerOptions) type {
             return .{ .consumed = consumed, .written = written };
         }
 
+        /// A `std.Io.Writer` adapter: bytes written to the
+        /// adapter are normalized and forwarded to a sink
+        /// writer. `flush` on the adapter forwards completed
+        /// segments and flushes the sink without ending the
+        /// stream; `finish` ends the stream (the final
+        /// segment is emitted and the sink flushed). A
+        /// normalization failure surfaces as
+        /// error.WriteFailed with the specific error in
+        /// `writer_error`; sink failures surface as
+        /// error.WriteFailed with `writer_error` null.
+        pub const Writer = struct {
+            interface: std.Io.Writer,
+            norm: *Self,
+            sink: *std.Io.Writer,
+            /// The normalization error behind a WriteFailed,
+            /// when the failure came from normalization.
+            writer_error: ?Error = null,
+            scratch: [1024]u8 = undefined,
+
+            const vtable: std.Io.Writer.VTable = .{
+                .drain = drain,
+                .flush = flushWriter,
+            };
+
+            /// End the stream: emit the final segment to the
+            /// sink and flush the sink. Writing after `finish`
+            /// fails with error.WriteFailed.
+            pub fn finish(self: *Writer) std.Io.Writer.Error!void {
+                // Flush buffered input through the normalizer
+                // first (drain with empty data).
+                _ = try drain(&self.interface, &.{""}, 1);
+                while (!self.norm.isFlushed()) {
+                    const n = self.norm.flush(&self.scratch) catch |err| {
+                        self.writer_error = err;
+                        return error.WriteFailed;
+                    };
+                    if (n > 0) try self.sink.writeAll(self.scratch[0..n]);
+                }
+                try self.sink.flush();
+            }
+
+            fn pump(self: *Writer, bytes: []const u8) std.Io.Writer.Error!void {
+                var consumed: usize = 0;
+                while (consumed < bytes.len) {
+                    const r = self.norm.write(bytes[consumed..], &self.scratch) catch |err| {
+                        self.writer_error = err;
+                        return error.WriteFailed;
+                    };
+                    consumed += r.consumed;
+                    if (r.written > 0)
+                        try self.sink.writeAll(self.scratch[0..r.written]);
+                    std.debug.assert(r.consumed > 0 or r.written > 0);
+                }
+            }
+
+            fn drainQueued(self: *Writer) std.Io.Writer.Error!void {
+                while (true) {
+                    const r = self.norm.write("", &self.scratch) catch |err| {
+                        self.writer_error = err;
+                        return error.WriteFailed;
+                    };
+                    if (r.written == 0) break;
+                    try self.sink.writeAll(self.scratch[0..r.written]);
+                }
+            }
+
+            fn drain(
+                w: *std.Io.Writer,
+                data: []const []const u8,
+                splat: usize,
+            ) std.Io.Writer.Error!usize {
+                const self: *Writer = @fieldParentPtr("interface", w);
+                const buffered = w.buffer[0..w.end];
+                w.end = 0;
+                try self.pump(buffered);
+                var consumed: usize = 0;
+                for (data[0 .. data.len - 1]) |slice| {
+                    try self.pump(slice);
+                    consumed += slice.len;
+                }
+                if (splat > 0) {
+                    const last = data[data.len - 1];
+                    for (0..splat) |_| try self.pump(last);
+                    consumed += last.len * splat;
+                }
+                return consumed;
+            }
+
+            fn flushWriter(w: *std.Io.Writer) std.Io.Writer.Error!void {
+                const self: *Writer = @fieldParentPtr("interface", w);
+                _ = try drain(w, &.{""}, 1);
+                try self.drainQueued();
+                try self.sink.flush();
+            }
+        };
+
+        /// Create a `std.Io.Writer` adapter forwarding
+        /// normalized output to `sink`. `buffer` is the
+        /// adapter's write buffer. The adapter borrows this
+        /// normalizer; call `finish` on the adapter to end
+        /// the stream.
+        pub fn writer(self: *Self, sink: *std.Io.Writer, buffer: []u8) Writer {
+            return .{
+                .interface = .{ .vtable = &Writer.vtable, .buffer = buffer },
+                .norm = self,
+                .sink = sink,
+            };
+        }
+
         /// Emit all remaining output. Call repeatedly until it
         /// returns 0 and `isFlushed` is true.
         pub fn flush(self: *Self, out: []u8) Error!usize {
@@ -249,4 +358,41 @@ pub fn normalizeIntoRuntime(
         .nfkc => if (comptime build_options.enable_nfkc) normalizeInto(.nfkc, input, out, policy) else error.FormDisabled,
         .nfkd => if (comptime build_options.enable_nfkc) normalizeInto(.nfkd, input, out, policy) else error.FormDisabled,
     };
+}
+
+test "writer adapter equals one-shot" {
+    const t = std.testing;
+    const inputs = [_][]const u8{
+        "Hello, world!",
+        "e\u{0301}cole \u{00C5}ngstr\u{00F6}m \u{AC01}\u{1100}\u{1161}",
+        "\u{1F600} flags \u{1F1E6}\u{1F1E7}",
+        "",
+    };
+    for (inputs) |input| {
+        const expected = try core.normalizeAlloc(t.allocator, .nfc, input, .strict);
+        defer t.allocator.free(expected);
+        for ([_]usize{ 1, 3, 16, 256 }) |buf_len| {
+            var sink_buf: [4096]u8 = undefined;
+            var sink = std.Io.Writer.fixed(&sink_buf);
+            var norm = Normalizer(.nfc, .{}).init();
+            var wbuf: [256]u8 = undefined;
+            var w = norm.writer(&sink, wbuf[0..buf_len]);
+            try w.interface.writeAll(input);
+            try w.interface.flush();
+            try w.finish();
+            try t.expectEqualStrings(expected, sink.buffered());
+        }
+    }
+}
+
+test "writer adapter surfaces normalization errors" {
+    const t = std.testing;
+    var sink_buf: [256]u8 = undefined;
+    var sink = std.Io.Writer.fixed(&sink_buf);
+    var norm = Normalizer(.nfc, .{}).init();
+    var wbuf: [16]u8 = undefined;
+    var w = norm.writer(&sink, &wbuf);
+    try w.interface.writeAll("ok\xFF");
+    try t.expectError(error.WriteFailed, w.interface.flush());
+    try t.expectEqual(@as(?Error, error.InvalidUtf8), w.writer_error);
 }
