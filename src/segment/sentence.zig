@@ -34,17 +34,28 @@ fn sbSaTerm(class: SbClass) bool {
     return class == .sterm or class == .aterm;
 }
 
+const ascii_sb_class: [128]SbClass = blk: {
+    @setEvalBranchQuota(100_000);
+    var a: [128]SbClass = undefined;
+    for (0..128) |i| a[i] = ud.sbClass(@intCast(i));
+    break :blk a;
+};
+
+fn classify(info: CpInfo) SbInfo {
+    const class = if (info.cp < 0x80) ascii_sb_class[info.cp] else ud.sbClass(info.cp);
+    return .{ .info = info, .class = class };
+}
+
 const SentenceRules = struct {
     pub const Info = SbInfo;
 
     pub fn infoAt(input: []const u8, pos: usize) Error!Info {
-        const info = try shell.decodeAt(input, pos);
-        return .{ .info = info, .class = ud.sbClass(info.cp) };
+        return classify(try shell.decodeAt(input, pos));
     }
 
     pub fn prevInfo(input: []const u8, pos: usize) Error!?Info {
         const back = (try shell.prevCp(input, pos)) orelse return null;
-        return .{ .info = back, .class = ud.sbClass(back.cp) };
+        return classify(back);
     }
 
     pub fn isIgnored(info: Info) bool {
@@ -72,8 +83,14 @@ const SentenceRules = struct {
         // SB5 (replacement): no break before Extend/Format.
         if (sbIgnored(curr.class)) return false;
 
-        const p = (try SentenceScanner.prevSignificant(input, pos)) orelse return true;
+        const p = if (!sbIgnored(prev_raw.class)) prev_raw else
+            (try SentenceScanner.prevSignificant(input, pos)) orelse return true;
         const cc = curr.class;
+        // The Close/Sp lookbacks (SB8-SB10) can only fire
+        // when the significant code point before the run is
+        // ATerm or STerm; skip the scans otherwise.
+        const term_lookback = p.class == .aterm or p.class == .sterm or
+            p.class == .close or p.class == .sp;
 
         // SB6: ATerm × Numeric.
         if (p.class == .aterm and cc == .numeric) return false;
@@ -85,7 +102,8 @@ const SentenceRules = struct {
         }
         // SB8: ATerm Close* Sp* × (¬(OLetter | Upper | Lower |
         // ParaSep | SATerm))* Lower.
-        if (try scanBackCloseSp(input, pos)) |before| {
+        if (term_lookback) {
+            if (try scanBackCloseSp(input, pos)) |before| {
             if (before.class == .aterm) {
                 var j = pos;
                 while (j < input.len) {
@@ -100,21 +118,22 @@ const SentenceRules = struct {
                     j = fwd.info.end;
                 }
             }
+            }
         }
         // SB8a: SATerm Close* Sp* × (SContinue | SATerm).
-        if (cc == .scontinue or sbSaTerm(cc)) {
+        if ((cc == .scontinue or sbSaTerm(cc)) and term_lookback) {
             if (try scanBackCloseSp(input, pos)) |before| {
                 if (sbSaTerm(before.class)) return false;
             }
         }
         // SB9: SATerm Close* × (Close | Sp | ParaSep).
-        if (cc == .close or cc == .sp or sbParaSep(cc)) {
+        if ((cc == .close or cc == .sp or sbParaSep(cc)) and term_lookback) {
             if (try scanBackClose(input, pos)) |before| {
                 if (sbSaTerm(before.class)) return false;
             }
         }
         // SB10: SATerm Close* Sp* × (Sp | ParaSep).
-        if (cc == .sp or sbParaSep(cc)) {
+        if ((cc == .sp or sbParaSep(cc)) and term_lookback) {
             if (try scanBackCloseSp(input, pos)) |before| {
                 if (sbSaTerm(before.class)) return false;
             }

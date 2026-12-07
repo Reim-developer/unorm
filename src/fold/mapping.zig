@@ -60,6 +60,12 @@ pub fn mapAlloc(
 
     var i: usize = 0;
     while (i < input.len) {
+        if (input[i] < 0x80) {
+            const mapped = try Engine.feedCp(&state, input[i], &out_cps);
+            try appendCps(allocator, &result, mapped);
+            i += 1;
+            continue;
+        }
         switch (utf8.decode(input[i..])) {
             .ok => |ok| {
                 const mapped = try Engine.feedCp(&state, ok.cp, &out_cps);
@@ -87,6 +93,10 @@ pub fn mapAlloc(
 
 fn appendCps(allocator: Allocator, result: *std.ArrayList(u8), cps: []const u21) Allocator.Error!void {
     for (cps) |cp| {
+        if (cp < 0x80) {
+            try result.append(allocator, @intCast(cp));
+            continue;
+        }
         var enc: [4]u8 = undefined;
         const len = utf8.encode(cp, &enc);
         try result.appendSlice(allocator, enc[0..len]);

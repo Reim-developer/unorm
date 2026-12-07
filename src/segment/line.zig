@@ -69,31 +69,46 @@ fn isExcludedBase(class: LbClass) bool {
     return isHardBreak(class) or class == .sp or class == .zw;
 }
 
+const ascii_lb_class: [128]LbClass = blk: {
+    @setEvalBranchQuota(100_000);
+    var a: [128]LbClass = undefined;
+    for (0..128) |i| a[i] = ud.lbClass(@intCast(i));
+    break :blk a;
+};
+
+fn classify(info: CpInfo) LbInfo {
+    if (info.cp < 0x80) {
+        // ASCII is never East Asian wide/full/halfwidth and
+        // has no initial/final punctuation quotation marks.
+        return .{
+            .info = info,
+            .class = ascii_lb_class[info.cp],
+            .eaw = .na,
+            .initial_quote = false,
+            .final_quote = false,
+            .lb30b_base = false,
+        };
+    }
+    return .{
+        .info = info,
+        .class = ud.lbClass(info.cp),
+        .eaw = ud.eaw(info.cp),
+        .initial_quote = ud.isInitialQuote(info.cp),
+        .final_quote = ud.isFinalQuote(info.cp),
+        .lb30b_base = ud.isLb30bBase(info.cp),
+    };
+}
+
 const LineRules = struct {
     pub const Info = LbInfo;
 
     pub fn infoAt(input: []const u8, pos: usize) Error!Info {
-        const info = try shell.decodeAt(input, pos);
-        return .{
-            .info = info,
-            .class = ud.lbClass(info.cp),
-            .eaw = ud.eaw(info.cp),
-            .initial_quote = ud.isInitialQuote(info.cp),
-            .final_quote = ud.isFinalQuote(info.cp),
-            .lb30b_base = ud.isLb30bBase(info.cp),
-        };
+        return classify(try shell.decodeAt(input, pos));
     }
 
     pub fn prevInfo(input: []const u8, pos: usize) Error!?Info {
         const back = (try shell.prevCp(input, pos)) orelse return null;
-        return .{
-            .info = back,
-            .class = ud.lbClass(back.cp),
-            .eaw = ud.eaw(back.cp),
-            .initial_quote = ud.isInitialQuote(back.cp),
-            .final_quote = ud.isFinalQuote(back.cp),
-            .lb30b_base = ud.isLb30bBase(back.cp),
-        };
+        return classify(back);
     }
 
     /// Unit ending at `pos`, or null at start of text. Combining
@@ -172,6 +187,30 @@ const LineRules = struct {
     /// NU (NU|SY|IS)*, the context LB25 requires before CL
     /// and CP.
     fn numericContextBefore(input: []const u8, unit: Unit) Error!bool {
+        // ASCII fast path: scan bytes while they are ASCII
+        // numeric-run members; a non-ASCII byte falls back to
+        // the unit scan.
+        if (unit.info.info.cp < 0x80) {
+            var saw_nu_ascii = false;
+            var j = unit.info.info.start;
+            var ascii_run = true;
+            while (j > 0) {
+                const b = input[j - 1];
+                if (b >= 0x80) {
+                    ascii_run = false;
+                    break;
+                }
+                switch (ascii_lb_class[b]) {
+                    .nu => saw_nu_ascii = true,
+                    // CM attaches to the preceding unit; the
+                    // scan continues through it.
+                    .sy, .is, .cm => {},
+                    else => break,
+                }
+                j -= 1;
+            }
+            if (ascii_run) return saw_nu_ascii;
+        }
         var saw_nu = false;
         var scan = try prevUnit(input, unit.info.info.start);
         while (scan) |u| {
@@ -304,7 +343,12 @@ const LineRules = struct {
         // cases are decided by LB4, LB5, LB8, and LB18 above).
         if (isCmOrZwj(curr.class)) return false;
 
-        const pe = (try prevUnit(input, pos)).?;
+        // An ASCII preceding code point is its own unit,
+        // except the C0 controls, which have class CM.
+        const pe = if (prev_raw.info.cp < 0x80 and !isCmOrZwj(prev_raw.class))
+            Unit{ .class = prev_raw.class, .info = prev_raw, .east_asian = false }
+        else
+            (try prevUnit(input, pos)).?;
         const pc = pe.class;
         const cc = curr.class;
 

@@ -39,25 +39,45 @@ fn isMidNumLetQ(class: WbClass) bool {
     return class == .mid_num_let or class == .single_quote;
 }
 
+const ascii_wb_class: [128]WbClass = blk: {
+    @setEvalBranchQuota(100_000);
+    var a: [128]WbClass = undefined;
+    for (0..128) |i| a[i] = ud.wbClass(@intCast(i));
+    break :blk a;
+};
+
+const ascii_ext_pict: [128]bool = blk: {
+    @setEvalBranchQuota(100_000);
+    var a: [128]bool = undefined;
+    for (0..128) |i| a[i] = ud.isExtendedPictographic(@intCast(i));
+    break :blk a;
+};
+
+fn classify(info: CpInfo) WbInfo {
+    if (info.cp < 0x80) {
+        return .{
+            .info = info,
+            .class = ascii_wb_class[info.cp],
+            .ext_pict = ascii_ext_pict[info.cp],
+        };
+    }
+    return .{
+        .info = info,
+        .class = ud.wbClass(info.cp),
+        .ext_pict = ud.isExtendedPictographic(info.cp),
+    };
+}
+
 const WordRules = struct {
     pub const Info = WbInfo;
 
     pub fn infoAt(input: []const u8, pos: usize) Error!Info {
-        const info = try shell.decodeAt(input, pos);
-        return .{
-            .info = info,
-            .class = ud.wbClass(info.cp),
-            .ext_pict = ud.isExtendedPictographic(info.cp),
-        };
+        return classify(try shell.decodeAt(input, pos));
     }
 
     pub fn prevInfo(input: []const u8, pos: usize) Error!?Info {
         const back = (try shell.prevCp(input, pos)) orelse return null;
-        return .{
-            .info = back,
-            .class = ud.wbClass(back.cp),
-            .ext_pict = ud.isExtendedPictographic(back.cp),
-        };
+        return classify(back);
     }
 
     pub fn isIgnored(info: Info) bool {
@@ -91,8 +111,14 @@ const WordRules = struct {
         // WB4 (replacement): no break before ignored code points.
         if (wbIgnored(curr.class)) return false;
 
-        const p = (try WordScanner.prevSignificant(input, pos)) orelse return true;
-        const p2 = try WordScanner.prevSignificant(input, p.info.start);
+        // The previous significant code point is the
+        // preceding code point itself unless it is ignored.
+        const p = if (!wbIgnored(prev_raw.class)) prev_raw else
+            (try WordScanner.prevSignificant(input, pos)) orelse return true;
+        // p2 (the significant code point before p) is computed
+        // only by the rules that need it.
+        var p2_cache: ?WbInfo = null;
+        var p2_computed = false;
         const pc = p.class;
         const cc = curr.class;
 
@@ -108,7 +134,11 @@ const WordRules = struct {
         }
         // WB7.
         if ((pc == .mid_letter or isMidNumLetQ(pc)) and isAhLetter(cc)) {
-            if (p2) |prev2| {
+            if (!p2_computed) {
+                p2_cache = try WordScanner.prevSignificant(input, p.info.start);
+                p2_computed = true;
+            }
+            if (p2_cache) |prev2| {
                 if (isAhLetter(prev2.class)) return false;
             }
         }
@@ -122,7 +152,11 @@ const WordRules = struct {
         }
         // WB7c.
         if (pc == .double_quote and cc == .hebrew_letter) {
-            if (p2) |prev2| {
+            if (!p2_computed) {
+                p2_cache = try WordScanner.prevSignificant(input, p.info.start);
+                p2_computed = true;
+            }
+            if (p2_cache) |prev2| {
                 if (prev2.class == .hebrew_letter) return false;
             }
         }
@@ -134,7 +168,11 @@ const WordRules = struct {
         if (pc == .numeric and isAhLetter(cc)) return false;
         // WB11.
         if ((pc == .mid_num or isMidNumLetQ(pc)) and cc == .numeric) {
-            if (p2) |prev2| {
+            if (!p2_computed) {
+                p2_cache = try WordScanner.prevSignificant(input, p.info.start);
+                p2_computed = true;
+            }
+            if (p2_cache) |prev2| {
                 if (prev2.class == .numeric) return false;
             }
         }

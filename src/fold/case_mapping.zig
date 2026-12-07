@@ -47,6 +47,44 @@ pub const max_lower_len = ud.max_lower_len;
 /// Maximum length of a full titlecase mapping.
 pub const max_title_len = ud.max_title_len;
 
+fn asciiMap(comptime kind: CaseKind) [128]u21 {
+    @setEvalBranchQuota(100_000);
+    var a: [128]u21 = undefined;
+    for (0..128) |i| {
+        const cp: u21 = @intCast(i);
+        const seq = switch (kind) {
+            .upper => ud.upperSeq(cp),
+            .lower => ud.lowerSeq(cp),
+            .title => ud.titleSeq(cp),
+        };
+        if (seq) |s| {
+            if (s.len != 1) @compileError("ASCII mapping is not one-to-one");
+            a[i] = s[0];
+        } else {
+            a[i] = cp;
+        }
+    }
+    return a;
+}
+
+const ascii_upper: [128]u21 = asciiMap(.upper);
+const ascii_lower: [128]u21 = asciiMap(.lower);
+const ascii_title: [128]u21 = asciiMap(.title);
+
+const ascii_cased: [128]bool = blk: {
+    @setEvalBranchQuota(100_000);
+    var a: [128]bool = undefined;
+    for (0..128) |i| a[i] = ud.isCased(@intCast(i));
+    break :blk a;
+};
+
+const ascii_case_ignorable: [128]bool = blk: {
+    @setEvalBranchQuota(100_000);
+    var a: [128]bool = undefined;
+    for (0..128) |i| a[i] = ud.isCaseIgnorable(@intCast(i));
+    break :blk a;
+};
+
 const capital_sigma: u21 = 0x03A3;
 const small_sigma: u21 = 0x03C3;
 const small_final_sigma: u21 = 0x03C2;
@@ -86,16 +124,40 @@ fn SigmaState(comptime max_pending: usize) type {
 
         /// Lowercase one code point with Final_Sigma context.
         fn feedLower(self: *Self, cp: u21, out: []u21) Error![]const u21 {
+            if (cp < 0x80) {
+                var n: usize = 0;
+                if (self.pending_len > 0) {
+                    if (ascii_case_ignorable[cp]) {
+                        if (self.pending_len == max_pending)
+                            return error.PendingTooLong;
+                        self.pending[self.pending_len] = cp;
+                        self.pending_len += 1;
+                        return out[0..0];
+                    }
+                    n = self.emitPending(out, !ascii_cased[cp]).len;
+                }
+                if (!ascii_case_ignorable[cp])
+                    self.last_significant_cased = ascii_cased[cp];
+                out[n] = ascii_lower[cp];
+                return out[0 .. n + 1];
+            }
+            return self.feedLowerKnown(cp, ud.isCased(cp), ud.isCaseIgnorable(cp), out);
+        }
+
+        /// Lowercase with precomputed Cased/Case_Ignorable
+        /// flags, so callers that already classified `cp` do
+        /// not repeat the table lookups.
+        fn feedLowerKnown(self: *Self, cp: u21, cased: bool, case_ignorable: bool, out: []u21) Error![]const u21 {
             var n: usize = 0;
             if (self.pending_len > 0) {
-                if (ud.isCaseIgnorable(cp)) {
+                if (case_ignorable) {
                     if (self.pending_len == max_pending)
                         return error.PendingTooLong;
                     self.pending[self.pending_len] = cp;
                     self.pending_len += 1;
                     return out[0..0];
                 }
-                n = self.emitPending(out, !ud.isCased(cp)).len;
+                n = self.emitPending(out, !cased).len;
             }
             if (cp == capital_sigma) {
                 // Preceded by a cased letter when the last
@@ -112,8 +174,8 @@ fn SigmaState(comptime max_pending: usize) type {
                 out[n] = small_sigma;
                 return out[0 .. n + 1];
             }
-            if (!ud.isCaseIgnorable(cp))
-                self.last_significant_cased = ud.isCased(cp);
+            if (!case_ignorable)
+                self.last_significant_cased = cased;
             if (ud.lowerSeq(cp)) |seq| {
                 @memcpy(out[n..][0..seq.len], seq);
                 return out[0 .. n + seq.len];
@@ -145,6 +207,10 @@ pub const UpperEngine = struct {
     }
 
     pub fn feedCp(_: *State, cp: u21, out: []u21) Error![]const u21 {
+        if (cp < 0x80) {
+            out[0] = ascii_upper[cp];
+            return out[0..1];
+        }
         if (ud.upperSeq(cp)) |seq| {
             @memcpy(out[0..seq.len], seq);
             return out[0..seq.len];
@@ -207,7 +273,20 @@ pub fn TitleEngine(comptime max_pending: usize) type {
         }
 
         pub fn feedCp(state: *State, cp: u21, out: []u21) Error![]const u21 {
-            if (ud.isCased(cp) and !state.seen_cased_in_word) {
+            if (cp < 0x80) {
+                if (ascii_cased[cp] and !state.seen_cased_in_word) {
+                    state.seen_cased_in_word = true;
+                    state.sigma.last_significant_cased = true;
+                    out[0] = ascii_title[cp];
+                    return out[0..1];
+                }
+                if (!ascii_cased[cp] and !ascii_case_ignorable[cp])
+                    state.seen_cased_in_word = false;
+                return state.sigma.feedLower(cp, out);
+            }
+            const cased = ud.isCased(cp);
+            const case_ignorable = ud.isCaseIgnorable(cp);
+            if (cased and !state.seen_cased_in_word) {
                 state.seen_cased_in_word = true;
                 state.sigma.last_significant_cased = true;
                 if (ud.titleSeq(cp)) |seq| {
@@ -217,9 +296,9 @@ pub fn TitleEngine(comptime max_pending: usize) type {
                 out[0] = cp;
                 return out[0..1];
             }
-            if (!ud.isCased(cp) and !ud.isCaseIgnorable(cp))
+            if (!cased and !case_ignorable)
                 state.seen_cased_in_word = false;
-            return state.sigma.feedLower(cp, out);
+            return state.sigma.feedLowerKnown(cp, cased, case_ignorable, out);
         }
 
         pub fn finish(state: *State, out: []u21) Error![]const u21 {

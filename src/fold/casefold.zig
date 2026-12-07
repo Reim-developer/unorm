@@ -9,6 +9,31 @@ const Allocator = std.mem.Allocator;
 const utf8 = @import("../utf8.zig");
 const ud = @import("../tables/unicode_data.zig");
 const mapping = @import("mapping.zig");
+
+const ascii_fold_full: [128]u21 = blk: {
+    @setEvalBranchQuota(100_000);
+    var a: [128]u21 = undefined;
+    for (0..128) |i| {
+        const cp: u21 = @intCast(i);
+        if (ud.foldFullSeq(cp)) |seq| {
+            if (seq.len != 1) @compileError("ASCII fold is not one-to-one");
+            a[i] = seq[0];
+        } else {
+            a[i] = cp;
+        }
+    }
+    break :blk a;
+};
+
+const ascii_fold_simple: [128]u21 = blk: {
+    @setEvalBranchQuota(100_000);
+    var a: [128]u21 = undefined;
+    for (0..128) |i| {
+        const cp: u21 = @intCast(i);
+        a[i] = ud.foldSimpleValue(cp) orelse cp;
+    }
+    break :blk a;
+};
 const build_options = @import("build_options");
 
 /// Errors reported by case folding operations.
@@ -39,6 +64,10 @@ pub const FoldFullEngine = struct {
     }
 
     pub fn feedCp(_: *State, cp: u21, out: []u21) Error![]const u21 {
+        if (cp < 0x80) {
+            out[0] = ascii_fold_full[cp];
+            return out[0..1];
+        }
         if (ud.foldFullSeq(cp)) |seq| {
             @memcpy(out[0..seq.len], seq);
             return out[0..seq.len];
@@ -68,6 +97,10 @@ pub const FoldSimpleEngine = struct {
     }
 
     pub fn feedCp(_: *State, cp: u21, out: []u21) Error![]const u21 {
+        if (cp < 0x80) {
+            out[0] = ascii_fold_simple[cp];
+            return out[0..1];
+        }
         out[0] = ud.foldSimpleValue(cp) orelse cp;
         return out[0..1];
     }
