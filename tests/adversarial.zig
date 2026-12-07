@@ -637,3 +637,147 @@ test "IDNA empty inputs and root labels" {
     const written = try unorm.toAsciiInto(a, &buf, .{}, "bücher.example");
     try testing.expectEqualSlices(u8, "xn--bcher-kva.example", written);
 }
+
+// ---------------------------------------------------------------------
+// Unicode 18 adversarial inputs
+// ---------------------------------------------------------------------
+
+test "line breaking under a soft-hyphen flood" {
+    const a = testing.allocator;
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(a);
+    // a SHY a SHY ... b: LB21 forbids the break before
+    // each soft hyphen; the break after it is permitted
+    // (LB20a applies only at word start).
+    for (0..5000) |_| try input.appendSlice(a, "a\u{00AD}");
+    try input.appendSlice(a, "b");
+    var it = unorm.LineBreakIterator.init(input.items);
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (try it.next()) |span| {
+        try testing.expectEqual(pos, span.start);
+        pos = span.end;
+        count += 1;
+    }
+    try testing.expectEqual(input.items.len, pos);
+    try testing.expectEqual(@as(usize, 5001), count);
+
+    // A word-initial run of soft hyphens: no break
+    // before HH (LB21), and only the first HH is
+    // word-initial, so the run forms one segment.
+    input.clearRetainingCapacity();
+    for (0..1000) |_| try input.appendSlice(a, "\u{00AD}");
+    try input.appendSlice(a, "b");
+    var it2 = unorm.LineBreakIterator.init(input.items);
+    const first = (try it2.next()).?;
+    try testing.expectEqual(@as(usize, 0), first.start);
+    try testing.expectEqual(input.items.len - 1, first.end);
+    const second = (try it2.next()).?;
+    try testing.expectEqualStrings("b", input.items[second.start..second.end]);
+    try testing.expectEqual(@as(?unorm.Span, null), try it2.next());
+}
+
+test "collation with FFFE segment floods under backwards secondary" {
+    const a = testing.allocator;
+    const opts = unorm.CollationOptions{
+        .strength = .identical,
+        .alternate = .non_ignorable,
+        .backwards_secondary = true,
+    };
+    var x: std.ArrayList(u8) = .empty;
+    defer x.deinit(a);
+    var y: std.ArrayList(u8) = .empty;
+    defer y.deinit(a);
+    try x.appendSlice(a, "e\u{0301}");
+    try y.appendSlice(a, "e");
+    for (0..500) |_| {
+        try x.appendSlice(a, "\u{FFFE}");
+        try y.appendSlice(a, "\u{FFFE}");
+    }
+    try x.appendSlice(a, "e");
+    try y.appendSlice(a, "e\u{0301}");
+    // The accent sits in the first segment of x and the
+    // last segment of y; segment-wise backwards
+    // comparison decides on the first segment.
+    try testing.expectEqual(std.math.Order.gt, try unorm.collateCompare(a, opts, x.items, y.items));
+    const kx = try unorm.sortKeyAlloc(a, opts, x.items);
+    defer a.free(kx);
+    const ky = try unorm.sortKeyAlloc(a, opts, y.items);
+    defer a.free(ky);
+    try testing.expectEqual(std.math.Order.gt, std.mem.order(u8, kx, ky));
+    // U+0001 interleaved with U+FFFE at identical
+    // strength: levels 1-3 tie, identical weights
+    // decide, and sort keys agree.
+    const p = "\u{0001}\u{FFFE}\u{0001}\u{FFFE}a";
+    const q = "\u{FFFE}\u{FFFE}a";
+    try testing.expectEqual(std.math.Order.gt, try unorm.collateCompare(a, opts, p, q));
+    const kp = try unorm.sortKeyAlloc(a, opts, p);
+    defer a.free(kp);
+    const kq = try unorm.sortKeyAlloc(a, opts, q);
+    defer a.free(kq);
+    try testing.expectEqual(std.math.Order.gt, std.mem.order(u8, kp, kq));
+}
+
+test "new scripts at 1 MiB: normalize, segment, collate" {
+    const a = testing.allocator;
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(a);
+    // Jurchen, Seal, Proto-Cuneiform, Tangut, Khitan.
+    const unit = "\u{18E00}\u{18E01}\u{3D000}\u{3D001}\u{125A8}\u{125A9}\u{17000}\u{18B00}";
+    while (input.items.len < 1024 * 1024) try input.appendSlice(a, unit);
+    // No decompositions: NFC and NFD are the identity.
+    const nfc = try unorm.normalizeAlloc(a, .nfc, input.items, .strict);
+    defer a.free(nfc);
+    try testing.expectEqualSlices(u8, input.items, nfc);
+    const nfd = try unorm.normalizeAlloc(a, .nfd, input.items, .strict);
+    defer a.free(nfd);
+    try testing.expectEqualSlices(u8, input.items, nfd);
+    // Word segmentation covers the input exactly.
+    var words = unorm.WordIterator.init(input.items);
+    var pos: usize = 0;
+    while (try words.next()) |span| {
+        try testing.expectEqual(pos, span.start);
+        pos = span.end;
+    }
+    try testing.expectEqual(input.items.len, pos);
+    // Line breaking covers the input exactly.
+    var lines = unorm.LineBreakIterator.init(input.items);
+    pos = 0;
+    while (try lines.next()) |span| {
+        try testing.expectEqual(pos, span.start);
+        pos = span.end;
+    }
+    try testing.expectEqual(input.items.len, pos);
+    // Collation: self-equality and prefix order.
+    const opts = unorm.CollationOptions{ .strength = .identical };
+    try testing.expectEqual(std.math.Order.eq, try unorm.collateCompare(a, opts, input.items, input.items));
+    try testing.expectEqual(std.math.Order.lt, try unorm.collateCompare(a, opts, input.items[0 .. input.items.len - unit.len], input.items));
+}
+
+test "IDNA with Unicode 18 scripts" {
+    const a = testing.allocator;
+    // Jurchen and Seal labels are valid and round-trip.
+    const jurchen = try unorm.toAsciiAlloc(a, .{}, "\u{18E00}\u{18E01}\u{18E02}.example");
+    defer a.free(jurchen);
+    try testing.expect(std.mem.startsWith(u8, jurchen, "xn--"));
+    const back = try unorm.toUnicodeAlloc(a, .{}, jurchen);
+    defer a.free(back);
+    try testing.expectEqualStrings("\u{18E00}\u{18E01}\u{18E02}.example", back);
+    const seal = try unorm.toAsciiAlloc(a, .{}, "\u{3D000}\u{3D001}.example");
+    defer a.free(seal);
+    const seal_back = try unorm.toUnicodeAlloc(a, .{}, seal);
+    defer a.free(seal_back);
+    try testing.expectEqualStrings("\u{3D000}\u{3D001}.example", seal_back);
+    // A label of many distinct Seal characters expands
+    // past the 63-octet A-label limit and fails closed.
+    var label: std.ArrayList(u8) = .empty;
+    defer label.deinit(a);
+    var cp: u21 = 0x3D000;
+    while (cp < 0x3D000 + 64) : (cp += 1) {
+        var enc: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(cp, &enc) catch unreachable;
+        try label.appendSlice(a, enc[0..len]);
+    }
+    try label.appendSlice(a, ".example");
+    try testing.expectError(error.LabelTooLong, unorm.toAsciiAlloc(a, .{}, label.items));
+}
