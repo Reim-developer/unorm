@@ -34,6 +34,11 @@ pub const Span = struct {
     pub fn text(self: Span, input: []const u8) []const u8 {
         return input[self.start..self.end];
     }
+
+    /// The segment's length in bytes.
+    pub fn len(self: Span) usize {
+        return self.end - self.start;
+    }
 };
 
 /// A decoded code point with its byte range.

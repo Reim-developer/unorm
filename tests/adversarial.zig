@@ -207,6 +207,8 @@ test "empty input and empty chunks" {
     try testing.expect((try words.next()) == null);
     var sentences = unorm.SentenceIterator.init("");
     try testing.expect((try sentences.next()) == null);
+    var lines = unorm.LineBreakIterator.init("");
+    try testing.expect((try lines.next()) == null);
 }
 
 test "large ASCII input is a fixed point" {
@@ -226,6 +228,73 @@ test "segmentation rejects ill-formed UTF-8" {
     try testing.expectError(error.InvalidUtf8, words.next());
     var sentences = unorm.SentenceIterator.init("\x80");
     try testing.expectError(error.InvalidUtf8, sentences.next());
+    // The boundary after a hard break is decided by the
+    // preceding code point alone, so the span before the
+    // ill-formed sequence is yielded first.
+    var lines = unorm.LineBreakIterator.init("ok\n\xFF");
+    const l1 = (try lines.next()).?;
+    try testing.expectEqualStrings("ok\n", l1.text("ok\n\xFF"));
+    try testing.expectError(error.InvalidUtf8, lines.next());
+}
+
+test "line breaking of emoji flag and ZWJ sequences" {
+    // LB30a: regional indicators pair up; no break inside a
+    // pair, break between pairs.
+    const flags = "\u{1F1FA}\u{1F1F8}\u{1F1E8}\u{1F1E6}";
+    var it = unorm.LineBreakIterator.init(flags);
+    const s1 = (try it.next()).?;
+    try testing.expectEqualStrings("\u{1F1FA}\u{1F1F8}", s1.text(flags));
+    const s2 = (try it.next()).?;
+    try testing.expectEqualStrings("\u{1F1E8}\u{1F1E6}", s2.text(flags));
+    try testing.expect((try it.next()) == null);
+
+    // LB8a: no break after a zero width joiner, so a ZWJ
+    // emoji sequence stays in one span.
+    const family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    var it2 = unorm.LineBreakIterator.init(family);
+    const whole = (try it2.next()).?;
+    try testing.expectEqualStrings(family, whole.text(family));
+    try testing.expect((try it2.next()) == null);
+
+    // LB30b: an emoji base does not break before an emoji
+    // modifier.
+    const thumb = "\u{1F44D}\u{1F3FD}";
+    var it3 = unorm.LineBreakIterator.init(thumb);
+    const t1 = (try it3.next()).?;
+    try testing.expectEqualStrings(thumb, t1.text(thumb));
+    try testing.expect((try it3.next()) == null);
+}
+
+test "line breaking under a combining-mark flood" {
+    // A base followed by 1,000 combining marks is one line
+    // span (LB9/LB10): no break before a combining mark.
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(testing.allocator);
+    try input.append(testing.allocator, 'a');
+    for (0..1000) |_| try input.appendSlice(testing.allocator, "\u{0301}");
+    try input.appendSlice(testing.allocator, " b");
+    var it = unorm.LineBreakIterator.init(input.items);
+    const s1 = (try it.next()).?;
+    try testing.expectEqual(@as(usize, 1 + 2000 + 1), s1.len());
+    const s2 = (try it.next()).?;
+    try testing.expectEqualStrings("b", s2.text(input.items));
+    try testing.expect((try it.next()) == null);
+}
+
+test "case mapping rejects ill-formed UTF-8 under strict" {
+    try testing.expectError(
+        error.InvalidUtf8,
+        unorm.toUpperAlloc(testing.allocator, "a\xFF", .strict),
+    );
+    var mapper = unorm.CaseMapper(.lower, .{}).init();
+    var out: [16]u8 = undefined;
+    _ = try mapper.write("A", &out, .strict);
+    try testing.expectError(error.InvalidUtf8, mapper.write("\xFF", &out, .strict));
+    // Poisoned until reset.
+    try testing.expectError(error.InvalidState, mapper.write("B", &out, .strict));
+    mapper.reset();
+    const r = try mapper.write("B", &out, .strict);
+    try testing.expectEqualStrings("b", out[0..r.written]);
 }
 
 test "segmentation of emoji flag and ZWJ sequences" {
