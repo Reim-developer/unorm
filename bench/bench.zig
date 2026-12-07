@@ -156,6 +156,147 @@ fn opCaseMap(comptime kind: unorm.CaseKind) fn (std.mem.Allocator, []const u8) u
     }.run;
 }
 
+/// Tokens of at most about 24 bytes at code point
+/// boundaries, split at spaces and newlines: name-like
+/// strings for collation measurement.
+const TokenIterator = struct {
+    input: []const u8,
+    pos: usize = 0,
+
+    fn next(self: *TokenIterator) ?[]const u8 {
+        while (self.pos < self.input.len and (self.input[self.pos] == ' ' or self.input[self.pos] == '\n')) {
+            self.pos += 1;
+        }
+        if (self.pos >= self.input.len) return null;
+        const start = self.pos;
+        while (self.pos < self.input.len) {
+            const c = self.input[self.pos];
+            if (c == ' ' or c == '\n') break;
+            const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+            self.pos += len;
+            if (self.pos - start >= 24) break;
+        }
+        return self.input[start..self.pos];
+    }
+};
+
+fn opCollationKey(comptime options: unorm.CollationOptions) fn (std.mem.Allocator, []const u8) usize {
+    return struct {
+        fn run(allocator: std.mem.Allocator, input: []const u8) usize {
+            var total: usize = 0;
+            var it = TokenIterator{ .input = input };
+            while (it.next()) |token| {
+                const key = unorm.sortKeyAlloc(allocator, options, token) catch unreachable;
+                defer allocator.free(key);
+                total += key.len + key[0];
+            }
+            return total;
+        }
+    }.run;
+}
+
+fn opCollationCompare(comptime options: unorm.CollationOptions) fn (std.mem.Allocator, []const u8) usize {
+    return struct {
+        fn run(allocator: std.mem.Allocator, input: []const u8) usize {
+            var total: usize = 0;
+            var it = TokenIterator{ .input = input };
+            var prev: ?[]const u8 = null;
+            while (it.next()) |token| {
+                if (prev) |p| {
+                    const order = unorm.collateCompare(allocator, options, p, token) catch unreachable;
+                    total += switch (order) {
+                        .lt => 1,
+                        .eq => 2,
+                        .gt => 3,
+                    };
+                }
+                prev = token;
+            }
+            return total;
+        }
+    }.run;
+}
+
+fn opIdnaToAscii(allocator: std.mem.Allocator, input: []const u8) usize {
+    var total: usize = 0;
+    var lines = std.mem.splitScalar(u8, input, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const out = unorm.toAsciiAlloc(allocator, .{}, line) catch unreachable;
+        defer allocator.free(out);
+        total += out.len + out[0];
+    }
+    return total;
+}
+
+fn opIdnaToUnicode(allocator: std.mem.Allocator, input: []const u8) usize {
+    var total: usize = 0;
+    var lines = std.mem.splitScalar(u8, input, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const out = unorm.toUnicodeAlloc(allocator, .{}, line) catch unreachable;
+        defer allocator.free(out);
+        total += out.len + out[0];
+    }
+    return total;
+}
+
+const ascii_domains = [_][]const u8{
+    "example.com",               "www.example.org",
+    "mail-server.example.net",   "a.b.c.d.example.com",
+    "shop.example.co.uk",        "api-v2.example.io",
+    "static-content.example.net", "user-name.example.com",
+};
+
+const european_domains = [_][]const u8{
+    "bücher.example",   "faß.example",
+    "münchen.example",  "παράδειγμα.example",
+    "пример.example",   "café.example",
+    "señor.example",    "łódź.example",
+    "zürich.example",   "são-paulo.example",
+};
+
+const cjk_domains = [_][]const u8{
+    "日本語.example", "中文.example",
+    "한국어.example", "東京.example",
+    "北京.example",   "서울.example",
+    "カタカナ.example", "ひらがな.example",
+};
+
+const bidi_domains = [_][]const u8{
+    "مثال.example",  "דוגמה.example",
+    "اختبار.example", "מבחן.example",
+    "موقع.example",  "אתר.example",
+};
+
+fn buildDomainCorpus(allocator: std.mem.Allocator, domains: []const []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    while (out.items.len < 1024 * 1024) {
+        for (domains) |domain| {
+            try out.appendSlice(allocator, domain);
+            try out.append(allocator, '\n');
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// The A-label form of a domain corpus, for toUnicode
+/// measurement.
+fn buildALabelCorpus(allocator: std.mem.Allocator, domain_corpus: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, domain_corpus, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const ascii = try unorm.toAsciiAlloc(allocator, .{}, line);
+        defer allocator.free(ascii);
+        try out.appendSlice(allocator, ascii);
+        try out.append(allocator, '\n');
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 const Op = struct {
     name: []const u8,
     run: *const fn (std.mem.Allocator, []const u8) usize,
@@ -176,6 +317,15 @@ const ops = [_]Op{
     .{ .name = "case upper", .run = opCaseMap(.upper) },
     .{ .name = "case lower", .run = opCaseMap(.lower) },
     .{ .name = "case title", .run = opCaseMap(.title) },
+    .{ .name = "collation key tertiary", .run = opCollationKey(.{}) },
+    .{ .name = "collation key identical", .run = opCollationKey(.{ .strength = .identical, .alternate = .non_ignorable }) },
+    .{ .name = "collation compare tertiary", .run = opCollationCompare(.{}) },
+    .{ .name = "collation compare identical", .run = opCollationCompare(.{ .strength = .identical, .alternate = .non_ignorable }) },
+};
+
+const idna_ops = [_]Op{
+    .{ .name = "idna toAscii", .run = opIdnaToAscii },
+    .{ .name = "idna toUnicode", .run = opIdnaToUnicode },
 };
 
 fn measure(io: std.Io, allocator: std.mem.Allocator, op: Op, input: []const u8) struct { mb_per_s: f64, checksum: usize } {
@@ -213,6 +363,17 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "combining", .data = try buildCombiningCorpus(allocator) },
     };
 
+    const domain_corpora = [_]Corpus{
+        .{ .name = "domains ascii", .data = try buildDomainCorpus(allocator, &ascii_domains) },
+        .{ .name = "domains european", .data = try buildDomainCorpus(allocator, &european_domains) },
+        .{ .name = "domains cjk", .data = try buildDomainCorpus(allocator, &cjk_domains) },
+        .{ .name = "domains bidi", .data = try buildDomainCorpus(allocator, &bidi_domains) },
+    };
+    var alabel_corpora: [domain_corpora.len]Corpus = undefined;
+    for (domain_corpora, 0..) |corpus, i| {
+        alabel_corpora[i] = .{ .name = corpus.name, .data = try buildALabelCorpus(allocator, corpus.data) };
+    }
+
     var out_buffer: [4096]u8 = undefined;
     var out = std.Io.File.stdout().writer(io, &out_buffer);
     const w = &out.interface;
@@ -226,5 +387,17 @@ pub fn main(init: std.process.Init) !void {
             try w.print("| {s} | {s} | {d:.1} | {d} |\n", .{ op.name, corpus.name, r.mb_per_s, r.checksum });
             try w.flush();
         }
+    }
+    // toAscii measures the Unicode domain corpora;
+    // toUnicode measures their A-label forms.
+    for (domain_corpora) |corpus| {
+        const r = measure(io, allocator, idna_ops[0], corpus.data);
+        try w.print("| {s} | {s} | {d:.1} | {d} |\n", .{ idna_ops[0].name, corpus.name, r.mb_per_s, r.checksum });
+        try w.flush();
+    }
+    for (alabel_corpora) |corpus| {
+        const r = measure(io, allocator, idna_ops[1], corpus.data);
+        try w.print("| {s} | {s} | {d:.1} | {d} |\n", .{ idna_ops[1].name, corpus.name, r.mb_per_s, r.checksum });
+        try w.flush();
     }
 }

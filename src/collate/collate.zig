@@ -374,18 +374,94 @@ const CeGenerator = struct {
     }
 };
 
+/// A growable buffer with inline stack storage: values
+/// stay on the stack until `stack_capacity` is exceeded,
+/// then move to a heap list. Used for per-call scratch
+/// space so short inputs allocate nothing.
+fn SmallBuffer(comptime T: type, comptime stack_capacity: usize) type {
+    return struct {
+        const Self = @This();
+
+        stack: [stack_capacity]T = undefined,
+        heap: std.ArrayList(T) = .empty,
+        len: usize = 0,
+
+        fn append(self: *Self, allocator: Allocator, item: T) Allocator.Error!void {
+            if (self.heap.items.len == 0 and self.len < stack_capacity) {
+                self.stack[self.len] = item;
+                self.len += 1;
+                return;
+            }
+            if (self.heap.items.len == 0) {
+                try self.heap.appendSlice(allocator, self.stack[0..self.len]);
+            }
+            try self.heap.append(allocator, item);
+            self.len += 1;
+        }
+
+        fn appendSlice(self: *Self, allocator: Allocator, slice: []const T) Allocator.Error!void {
+            for (slice) |item| try self.append(allocator, item);
+        }
+
+        fn resize(self: *Self, allocator: Allocator, new_len: usize) Allocator.Error!void {
+            while (self.len < new_len) try self.append(allocator, undefined);
+            self.len = new_len;
+            if (self.heap.items.len > 0) self.heap.items.len = new_len;
+        }
+
+        fn items(self: *const Self) []const T {
+            return if (self.heap.items.len > 0) self.heap.items else self.stack[0..self.len];
+        }
+
+        fn itemsMut(self: *Self) []T {
+            return if (self.heap.items.len > 0) self.heap.items else self.stack[0..self.len];
+        }
+
+        fn deinit(self: *Self, allocator: Allocator) void {
+            self.heap.deinit(allocator);
+        }
+    };
+}
+
+/// True when `cps` is already in NFD: no code point
+/// decomposes canonically (Hangul syllables decompose
+/// algorithmically) and non-starters are in canonical
+/// order within each segment.
+fn isNfd(cps: []const u21) bool {
+    var decomp_buf: [ud.max_decomp_len]u21 = undefined;
+    var last_ccc: u8 = 0;
+    for (cps) |cp| {
+        const seq = ud.decompose(.nfd, cp, &decomp_buf);
+        if (seq.len != 1 or seq[0] != cp) return false;
+        const cc = ud.ccc(cp);
+        if (cc == 0) {
+            last_ccc = 0;
+        } else {
+            if (cc < last_ccc) return false;
+            last_ccc = cc;
+        }
+    }
+    return true;
+}
+
 /// NFD code points of a code point sequence. Scalar runs go
 /// through the normalization pipeline; surrogate code points
 /// (accepted only by the code point entry points) have
 /// canonical combining class 0 and no decomposition, so they
 /// pass through as starters and are weighted as unassigned
 /// code points (UTS #10 Section 10.1.1).
-fn nfdCodePoints(allocator: Allocator, cps: []const u21) (Error || Allocator.Error)![]u21 {
+fn nfdCodePoints(
+    allocator: Allocator,
+    cps: []const u21,
+    out: *SmallBuffer(u21, 128),
+) (Error || Allocator.Error)!void {
     for (cps) |cp| {
         if (cp > 0x10FFFF) return error.InvalidCodePoint;
     }
-    var out: std.ArrayList(u21) = .empty;
-    errdefer out.deinit(allocator);
+    if (isNfd(cps)) {
+        try out.appendSlice(allocator, cps);
+        return;
+    }
     var i: usize = 0;
     while (i < cps.len) {
         if (cps[i] >= 0xD800 and cps[i] <= 0xDFFF) {
@@ -415,41 +491,81 @@ fn nfdCodePoints(allocator: Allocator, cps: []const u21) (Error || Allocator.Err
         }
         i = j;
     }
-    return out.toOwnedSlice(allocator);
 }
 
 /// NFD code points of UTF-8 input.
-fn nfdFromUtf8(allocator: Allocator, options: Options, input: []const u8) (Error || Allocator.Error)![]u21 {
-    const nfd = normalize_mod.normalizeAlloc(allocator, .nfd, input, options.invalid_utf8) catch |err| switch (err) {
-        error.InvalidUtf8 => return error.InvalidUtf8,
+fn nfdFromUtf8(
+    allocator: Allocator,
+    options: Options,
+    input: []const u8,
+    out: *SmallBuffer(u21, 128),
+) (Error || Allocator.Error)!void {
+    // Decode first (applying the ill-formed policy), then
+    // skip the normalization pipeline when the result is
+    // already in NFD. ASCII input is the common case.
+    var i: usize = 0;
+    while (i < input.len) {
+        switch (utf8.decode(input[i..])) {
+            .ok => |ok| {
+                try out.append(allocator, ok.cp);
+                i += ok.len;
+            },
+            .invalid => |subpart| {
+                if (options.invalid_utf8 == .strict) return error.InvalidUtf8;
+                try out.append(allocator, 0xFFFD);
+                i += subpart;
+            },
+            .incomplete => {
+                if (options.invalid_utf8 == .strict) return error.InvalidUtf8;
+                try out.append(allocator, 0xFFFD);
+                i = input.len;
+            },
+        }
+    }
+    if (isNfd(out.items())) return;
+    // Full normalization of the decoded sequence (the
+    // replacement code points are starters with no
+    // decomposition, so this equals normalizing the
+    // original input under the policy).
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(allocator);
+    for (out.items()) |cp| {
+        var enc: [4]u8 = undefined;
+        const len = utf8.encode(cp, &enc);
+        try bytes.appendSlice(allocator, enc[0..len]);
+    }
+    const nfd = normalize_mod.normalizeAlloc(allocator, .nfd, bytes.items, .strict) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => unreachable,
     };
     defer allocator.free(nfd);
-    var out: std.ArrayList(u21) = .empty;
-    errdefer out.deinit(allocator);
-    var i: usize = 0;
-    while (i < nfd.len) {
-        const ok = utf8.decode(nfd[i..]).ok;
+    out.len = 0;
+    out.heap.clearRetainingCapacity();
+    var k: usize = 0;
+    while (k < nfd.len) {
+        const ok = utf8.decode(nfd[k..]).ok;
         try out.append(allocator, ok.cp);
-        i += ok.len;
+        k += ok.len;
     }
-    return out.toOwnedSlice(allocator);
 }
 
 /// Weighted collation elements of NFD code points.
-fn weightedCes(allocator: Allocator, options: Options, nfd_cps: []const u21) Allocator.Error![]WeightedCe {
-    const removed = try allocator.alloc(bool, nfd_cps.len);
-    defer allocator.free(removed);
+fn weightedCes(
+    allocator: Allocator,
+    options: Options,
+    nfd_cps: []const u21,
+    out: *SmallBuffer(WeightedCe, 192),
+) Allocator.Error!void {
+    var removed_buf = SmallBuffer(bool, 256){};
+    defer removed_buf.deinit(allocator);
+    try removed_buf.resize(allocator, nfd_cps.len);
+    const removed = removed_buf.itemsMut();
     @memset(removed, false);
     var gen = CeGenerator{ .cps = nfd_cps, .removed = removed };
     var weighter = Weighter{ .options = options };
-    var out: std.ArrayList(WeightedCe) = .empty;
-    errdefer out.deinit(allocator);
     while (gen.next()) |ce| {
         try out.append(allocator, weighter.weight(ce));
     }
-    return out.toOwnedSlice(allocator);
 }
 
 const Level = enum { primary, secondary, case_level, tertiary, quaternary };
@@ -593,18 +709,23 @@ const AllocWriter = struct {
 };
 
 fn sortKeyFromNfd(allocator: Allocator, options: Options, nfd_cps: []const u21) (Error || Allocator.Error)![]u8 {
-    const ces = try weightedCes(allocator, options, nfd_cps);
-    defer allocator.free(ces);
+    var ces_buf = SmallBuffer(WeightedCe, 192){};
+    defer ces_buf.deinit(allocator);
+    try weightedCes(allocator, options, nfd_cps, &ces_buf);
+    const ces = ces_buf.items();
     var list: std.ArrayList(u8) = .empty;
     errdefer list.deinit(allocator);
+    try list.ensureTotalCapacity(allocator, ces.len * 8 + nfd_cps.len * 3 + 16);
     var writer = AllocWriter{ .allocator = allocator, .list = &list };
     try writeKey(&writer, options, ces, nfd_cps);
     return list.toOwnedSlice(allocator);
 }
 
 fn sortKeyIntoFromNfd(allocator: Allocator, buf: []u8, options: Options, nfd_cps: []const u21) (Error || Allocator.Error)![]u8 {
-    const ces = try weightedCes(allocator, options, nfd_cps);
-    defer allocator.free(ces);
+    var ces_buf = SmallBuffer(WeightedCe, 192){};
+    defer ces_buf.deinit(allocator);
+    try weightedCes(allocator, options, nfd_cps, &ces_buf);
+    const ces = ces_buf.items();
     var counter = CountingWriter{};
     try writeKey(&counter, options, ces, nfd_cps);
     if (counter.len > buf.len) return error.NoSpaceLeft;
@@ -681,10 +802,14 @@ fn compareIdentical(a: []const u21, b: []const u21) Order {
 }
 
 fn compareFromNfd(allocator: Allocator, options: Options, a_nfd: []const u21, b_nfd: []const u21) Allocator.Error!Order {
-    const a_ces = try weightedCes(allocator, options, a_nfd);
-    defer allocator.free(a_ces);
-    const b_ces = try weightedCes(allocator, options, b_nfd);
-    defer allocator.free(b_ces);
+    var a_buf = SmallBuffer(WeightedCe, 192){};
+    defer a_buf.deinit(allocator);
+    try weightedCes(allocator, options, a_nfd, &a_buf);
+    var b_buf = SmallBuffer(WeightedCe, 192){};
+    defer b_buf.deinit(allocator);
+    try weightedCes(allocator, options, b_nfd, &b_buf);
+    const a_ces = a_buf.items();
+    const b_ces = b_buf.items();
     var level_buf: [5]Level = undefined;
     for (participatingLevels(options, &level_buf)) |level| {
         const order = compareLevel(a_ces, b_ces, level, options);
@@ -706,9 +831,10 @@ pub fn sortKeyAlloc(
     input: []const u8,
 ) (Error || Allocator.Error)![]u8 {
     requireEnabled();
-    const nfd_cps = try nfdFromUtf8(allocator, options, input);
-    defer allocator.free(nfd_cps);
-    return sortKeyFromNfd(allocator, options, nfd_cps);
+    var nfd_buf = SmallBuffer(u21, 128){};
+    defer nfd_buf.deinit(allocator);
+    try nfdFromUtf8(allocator, options, input, &nfd_buf);
+    return sortKeyFromNfd(allocator, options, nfd_buf.items());
 }
 
 /// Build the sort key of `input` under `options` into
@@ -723,9 +849,10 @@ pub fn sortKeyInto(
     input: []const u8,
 ) (Error || Allocator.Error)![]u8 {
     requireEnabled();
-    const nfd_cps = try nfdFromUtf8(allocator, options, input);
-    defer allocator.free(nfd_cps);
-    return sortKeyIntoFromNfd(allocator, buf, options, nfd_cps);
+    var nfd_buf = SmallBuffer(u21, 128){};
+    defer nfd_buf.deinit(allocator);
+    try nfdFromUtf8(allocator, options, input, &nfd_buf);
+    return sortKeyIntoFromNfd(allocator, buf, options, nfd_buf.items());
 }
 
 /// Compare `a` and `b` under `options` without
@@ -738,11 +865,13 @@ pub fn compare(
     b: []const u8,
 ) (Error || Allocator.Error)!Order {
     requireEnabled();
-    const a_nfd = try nfdFromUtf8(allocator, options, a);
-    defer allocator.free(a_nfd);
-    const b_nfd = try nfdFromUtf8(allocator, options, b);
-    defer allocator.free(b_nfd);
-    return compareFromNfd(allocator, options, a_nfd, b_nfd);
+    var a_buf = SmallBuffer(u21, 128){};
+    defer a_buf.deinit(allocator);
+    try nfdFromUtf8(allocator, options, a, &a_buf);
+    var b_buf = SmallBuffer(u21, 128){};
+    defer b_buf.deinit(allocator);
+    try nfdFromUtf8(allocator, options, b, &b_buf);
+    return compareFromNfd(allocator, options, a_buf.items(), b_buf.items());
 }
 
 /// Build the sort key of a code point sequence under
@@ -756,9 +885,10 @@ pub fn sortKeyCodePointsAlloc(
     cps: []const u21,
 ) (Error || Allocator.Error)![]u8 {
     requireEnabled();
-    const nfd_cps = try nfdCodePoints(allocator, cps);
-    defer allocator.free(nfd_cps);
-    return sortKeyFromNfd(allocator, options, nfd_cps);
+    var nfd_buf = SmallBuffer(u21, 128){};
+    defer nfd_buf.deinit(allocator);
+    try nfdCodePoints(allocator, cps, &nfd_buf);
+    return sortKeyFromNfd(allocator, options, nfd_buf.items());
 }
 
 /// Build the sort key of a code point sequence into `buf`.
@@ -770,9 +900,10 @@ pub fn sortKeyCodePointsInto(
     cps: []const u21,
 ) (Error || Allocator.Error)![]u8 {
     requireEnabled();
-    const nfd_cps = try nfdCodePoints(allocator, cps);
-    defer allocator.free(nfd_cps);
-    return sortKeyIntoFromNfd(allocator, buf, options, nfd_cps);
+    var nfd_buf = SmallBuffer(u21, 128){};
+    defer nfd_buf.deinit(allocator);
+    try nfdCodePoints(allocator, cps, &nfd_buf);
+    return sortKeyIntoFromNfd(allocator, buf, options, nfd_buf.items());
 }
 
 /// Compare two code point sequences under `options`
@@ -785,11 +916,13 @@ pub fn compareCodePoints(
     b: []const u21,
 ) (Error || Allocator.Error)!Order {
     requireEnabled();
-    const a_nfd = try nfdCodePoints(allocator, a);
-    defer allocator.free(a_nfd);
-    const b_nfd = try nfdCodePoints(allocator, b);
-    defer allocator.free(b_nfd);
-    return compareFromNfd(allocator, options, a_nfd, b_nfd);
+    var a_buf = SmallBuffer(u21, 128){};
+    defer a_buf.deinit(allocator);
+    try nfdCodePoints(allocator, a, &a_buf);
+    var b_buf = SmallBuffer(u21, 128){};
+    defer b_buf.deinit(allocator);
+    try nfdCodePoints(allocator, b, &b_buf);
+    return compareFromNfd(allocator, options, a_buf.items(), b_buf.items());
 }
 
 test "basic ordering" {

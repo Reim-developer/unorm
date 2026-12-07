@@ -24,6 +24,7 @@ const Allocator = std.mem.Allocator;
 const utf8 = @import("../utf8.zig");
 const ud = @import("../tables/unicode_data.zig");
 const normalize_mod = @import("../normalize/normalize.zig");
+const quick_check_mod = @import("../normalize/quick_check.zig");
 const punycode = @import("punycode.zig");
 const build_options = @import("build_options");
 
@@ -224,7 +225,12 @@ pub const CodePointResult = struct {
 // ---------------------------------------------------------------------
 
 const Label = struct {
-    cps: std.ArrayList(u21),
+    /// Label code points: a slice of the normalized
+    /// string, or the owned decoded replacement.
+    cps: []const u21,
+    /// Owned decoded replacement, when the label came
+    /// from A-label decoding.
+    owned: ?[]u21 = null,
     /// False when A-label processing recorded an error
     /// and skipped validation (Section 4 steps 4.1-4.3).
     validated: bool = true,
@@ -234,11 +240,16 @@ const Label = struct {
 
 const Processed = struct {
     labels: std.ArrayList(Label),
+    /// The normalized string backing the label slices.
+    nfc: []u21,
     violations: Violations,
 
     fn deinit(self: *Processed, allocator: Allocator) void {
-        for (self.labels.items) |*label| label.cps.deinit(allocator);
+        for (self.labels.items) |*label| {
+            if (label.owned) |owned| allocator.free(owned);
+        }
         self.labels.deinit(allocator);
+        allocator.free(self.nfc);
     }
 };
 
@@ -251,6 +262,24 @@ fn isSurrogate(cp: u21) bool {
 /// no decomposition), which keeps the result identical to
 /// normalizing the scalar runs around them.
 fn nfcCodePoints(allocator: Allocator, cps: []const u21) Allocator.Error![]u21 {
+    // ASCII fast path: ASCII is invariant under NFC.
+    if (allAscii(cps)) return allocator.dupe(u21, cps);
+    // Already-NFC fast path: the quick check accepts
+    // most precomposed text without the full pipeline.
+    {
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(allocator);
+        for (cps) |cp| {
+            if (isSurrogate(cp)) break;
+            var enc: [4]u8 = undefined;
+            const len = utf8.encode(cp, &enc);
+            try bytes.appendSlice(allocator, enc[0..len]);
+        } else {
+            if (quick_check_mod.isNormalized(.nfc, bytes.items)) {
+                return allocator.dupe(u21, cps);
+            }
+        }
+    }
     var out: std.ArrayList(u21) = .empty;
     errdefer out.deinit(allocator);
     var i: usize = 0;
@@ -338,6 +367,16 @@ fn allAscii(cps: []const u21) bool {
 /// Section 4 step 1: map each code point through the
 /// IdnaMappingTable.
 fn mapCodePoints(allocator: Allocator, options: Options, input: []const u21) Allocator.Error![]u21 {
+    // ASCII fast path: the only ASCII mapping is
+    // uppercase to lowercase (every other ASCII code
+    // point is valid in the mapping table).
+    if (allAscii(input)) {
+        const out = try allocator.alloc(u21, input.len);
+        for (input, 0..) |cp, i| {
+            out[i] = if (cp >= 'A' and cp <= 'Z') cp + 32 else cp;
+        }
+        return out;
+    }
     var out: std.ArrayList(u21) = .empty;
     errdefer out.deinit(allocator);
     for (input) |cp| {
@@ -472,8 +511,11 @@ fn validateLabel(
     violations: *Violations,
 ) Allocator.Error!void {
     if (label.len == 0) return;
-    // Step 1: NFC.
-    if (!try isNfc(allocator, label)) violations.not_nfc = true;
+    // Step 1: NFC. Labels split from the normalized
+    // string are NFC by construction ('.' is a starter,
+    // so no segment crosses a label boundary); only
+    // decoded labels need the check.
+    if (was_decoded and !try isNfc(allocator, label)) violations.not_nfc = true;
     // Steps 2-4: hyphens.
     if (options.check_hyphens) {
         if (label.len >= 4 and label[2] == '-' and label[3] == '-') {
@@ -556,7 +598,7 @@ fn checkBidiLabel(label: []const u21, violations: *Violations) void {
 
 fn isBidiDomain(labels: []const Label) bool {
     for (labels) |label| {
-        for (label.cps.items) |cp| {
+        for (label.cps) |cp| {
             switch (ud.bidiClass(cp)) {
                 .r, .al, .an => return true,
                 else => {},
@@ -578,33 +620,32 @@ fn processDomain(allocator: Allocator, options: Options, input: []const u21) (Er
     const mapped = try mapCodePoints(allocator, options, input);
     defer allocator.free(mapped);
     const nfc = try nfcCodePoints(allocator, mapped);
-    defer allocator.free(nfc);
+    errdefer allocator.free(nfc);
 
     var labels: std.ArrayList(Label) = .empty;
     errdefer {
-        for (labels.items) |*label| label.cps.deinit(allocator);
+        for (labels.items) |*label| {
+            if (label.owned) |owned| allocator.free(owned);
+        }
         labels.deinit(allocator);
     }
     var it = LabelIterator{ .cps = nfc };
     while (it.next()) |slice| {
-        var label = Label{ .cps = .empty };
-        errdefer label.cps.deinit(allocator);
-        try label.cps.appendSlice(allocator, slice);
-        try labels.append(allocator, label);
+        try labels.append(allocator, .{ .cps = slice });
     }
 
     // Step 4: convert and validate each label.
     for (labels.items) |*label| {
-        if (startsWithXnPrefix(label.cps.items)) {
+        if (startsWithXnPrefix(label.cps)) {
             // Step 4.1: non-ASCII in an A-label.
-            if (!allAscii(label.cps.items)) {
+            if (!allAscii(label.cps)) {
                 violations.punycode = true;
                 label.validated = false;
                 continue;
             }
             var bytes: std.ArrayList(u8) = .empty;
             defer bytes.deinit(allocator);
-            for (label.cps.items[4..]) |cp| try bytes.append(allocator, @intCast(cp));
+            for (label.cps[4..]) |cp| try bytes.append(allocator, @intCast(cp));
             const decoded = punycode.decodeAlloc(allocator, bytes.items) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
@@ -617,34 +658,32 @@ fn processDomain(allocator: Allocator, options: Options, input: []const u21) (Er
             // The label is replaced by the decoded form and
             // an error recorded; validation is skipped.
             if (decoded.len == 0 or allAscii(decoded)) {
-                label.cps.clearRetainingCapacity();
-                try label.cps.appendSlice(allocator, decoded);
-                allocator.free(decoded);
+                label.owned = decoded;
+                label.cps = decoded;
                 violations.punycode = true;
                 label.validated = false;
                 label.decoded = true;
                 continue;
             }
-            label.cps.clearRetainingCapacity();
-            try label.cps.appendSlice(allocator, decoded);
-            allocator.free(decoded);
+            label.owned = decoded;
+            label.cps = decoded;
             label.decoded = true;
             // Step 4.4: validate under nontransitional
             // processing.
-            try validateLabel(allocator, options, label.cps.items, false, true, &violations);
+            try validateLabel(allocator, options, label.cps, false, true, &violations);
         } else {
-            try validateLabel(allocator, options, label.cps.items, options.transitional, false, &violations);
+            try validateLabel(allocator, options, label.cps, options.transitional, false, &violations);
         }
     }
 
     // Step 9 of Section 4.1: bidi criteria.
     if (options.check_bidi and isBidiDomain(labels.items)) {
         for (labels.items) |*label| {
-            if (label.validated) checkBidiLabel(label.cps.items, &violations);
+            if (label.validated) checkBidiLabel(label.cps, &violations);
         }
     }
 
-    return .{ .labels = labels, .violations = violations };
+    return .{ .labels = labels, .nfc = nfc, .violations = violations };
 }
 
 fn joinLabels(allocator: Allocator, labels: []const Label) Allocator.Error![]u21 {
@@ -652,7 +691,7 @@ fn joinLabels(allocator: Allocator, labels: []const Label) Allocator.Error![]u21
     errdefer out.deinit(allocator);
     for (labels, 0..) |label, i| {
         if (i > 0) try out.append(allocator, 0x2E);
-        try out.appendSlice(allocator, label.cps.items);
+        try out.appendSlice(allocator, label.cps);
     }
     return out.toOwnedSlice(allocator);
 }
@@ -661,7 +700,7 @@ fn joinLabels(allocator: Allocator, labels: []const Label) Allocator.Error![]u21
 /// is a violation unless it is a trailing root label.
 fn checkEmptyLabels(labels: []const Label, violations: *Violations) void {
     for (labels, 0..) |label, i| {
-        if (label.cps.items.len == 0) {
+        if (label.cps.len == 0) {
             const is_root = i == labels.len - 1 and labels.len > 1;
             if (!is_root) violations.empty_label = true;
         }
@@ -689,57 +728,57 @@ fn toAsciiCodePoints(
     defer processed.deinit(allocator);
     var violations = processed.violations;
 
-    // Encode non-ASCII labels as A-labels.
-    var out_labels: std.ArrayList(std.ArrayList(u21)) = .empty;
-    defer {
-        for (out_labels.items) |*l| l.deinit(allocator);
-        out_labels.deinit(allocator);
-    }
+    // Encode non-ASCII labels as A-labels, building the
+    // output directly and recording label byte lengths
+    // for VerifyDnsLength.
+    var out: std.ArrayList(u21) = .empty;
+    errdefer out.deinit(allocator);
+    var label_lens: std.ArrayList(usize) = .empty;
+    defer label_lens.deinit(allocator);
+    try label_lens.ensureTotalCapacity(allocator, processed.labels.items.len);
     var total_len: usize = 0;
-    for (processed.labels.items) |*label| {
-        var out_label: std.ArrayList(u21) = .empty;
-        errdefer out_label.deinit(allocator);
-        if (allAscii(label.cps.items)) {
-            try out_label.appendSlice(allocator, label.cps.items);
+    for (processed.labels.items, 0..) |*label, i| {
+        if (i > 0) {
+            try out.append(allocator, 0x2E);
+            total_len += 1;
+        }
+        const start = out.items.len;
+        if (allAscii(label.cps)) {
+            try out.appendSlice(allocator, label.cps);
         } else {
-            const encoded = punycode.encodeAlloc(allocator, label.cps.items) catch |err| switch (err) {
+            const encoded = punycode.encodeAlloc(allocator, label.cps) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
                     violations.punycode_encode = true;
-                    try out_label.appendSlice(allocator, label.cps.items);
-                    try out_labels.append(allocator, out_label);
+                    try out.appendSlice(allocator, label.cps);
+                    const len = utf8ByteLen(out.items[start..]);
+                    label_lens.appendAssumeCapacity(len);
+                    total_len += len;
                     continue;
                 },
             };
             defer allocator.free(encoded);
-            try out_label.appendSlice(allocator, &.{ 'x', 'n', '-', '-' });
-            for (encoded) |b| try out_label.append(allocator, b);
+            try out.appendSlice(allocator, &.{ 'x', 'n', '-', '-' });
+            for (encoded) |b| try out.append(allocator, b);
         }
-        try out_labels.append(allocator, out_label);
+        const len = utf8ByteLen(out.items[start..]);
+        label_lens.appendAssumeCapacity(len);
+        total_len += len;
     }
 
     // VerifyDnsLength.
     if (options.verify_dns_length) {
-        for (out_labels.items, 0..) |out_label, i| {
-            const len = utf8ByteLen(out_label.items);
+        for (label_lens.items) |len| {
             if (len < 1 or len > 63) violations.label_length = true;
-            total_len += len;
-            if (i > 0) total_len += 1; // dot
         }
         // Exclude the root label and its dot.
         var domain_len = total_len;
-        if (out_labels.items.len > 1 and out_labels.items[out_labels.items.len - 1].items.len == 0) {
+        if (label_lens.items.len > 1 and label_lens.items[label_lens.items.len - 1] == 0) {
             domain_len -= 1;
         }
         if (domain_len < 1 or domain_len > 253) violations.domain_length = true;
     }
 
-    var out: std.ArrayList(u21) = .empty;
-    errdefer out.deinit(allocator);
-    for (out_labels.items, 0..) |out_label, i| {
-        if (i > 0) try out.append(allocator, 0x2E);
-        try out.appendSlice(allocator, out_label.items);
-    }
     return .{ .code_points = try out.toOwnedSlice(allocator), .violations = violations };
 }
 
