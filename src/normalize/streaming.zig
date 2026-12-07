@@ -1,0 +1,235 @@
+//! Streaming normalization (UAX #15) with bounded state.
+//!
+//! The streaming normalizer processes input in arbitrary chunks.
+//! Its internal state is one segment (a starter and its following
+//! non-starters, after decomposition) plus a bounded output queue;
+//! canonical reordering and composition are applied when a segment
+//! is complete, so output is identical for every chunking of the
+//! same input.
+
+const std = @import("std");
+const utf8 = @import("../utf8.zig");
+const ud = @import("../tables/unicode_data.zig");
+const core = @import("normalize.zig");
+const build_options = @import("build_options");
+
+const Form = core.Form;
+const InvalidUtf8Policy = core.InvalidUtf8Policy;
+const Error = core.Error;
+const Entry = core.Entry;
+const processSegment = core.processSegment;
+const canMergeStarter = core.canMergeStarter;
+
+/// Options for the streaming normalizer.
+pub const NormalizerOptions = struct {
+    /// Maximum number of decomposed code points held in one
+    /// segment. Longer segments report error.SegmentTooLong.
+    max_segment_cps: usize = 256,
+    /// Policy for ill-formed UTF-8 input.
+    invalid_utf8: InvalidUtf8Policy = .strict,
+};
+
+/// Streaming normalizer for one normalization form.
+///
+/// Feed input with `write`, supplying an output buffer; loop
+/// while `consumed` is less than the input length. Finish with
+/// `flush` until it returns 0 and `isFlushed` is true. After any
+/// error the stream is poisoned; call `reset` to reuse it.
+pub fn Normalizer(comptime form: Form, comptime opts: NormalizerOptions) type {
+    if (comptime form.isCompatibility() and !build_options.enable_nfkc) {
+        @compileError("unorm: NFKC/NFKD used but the package was built with -Dnfkc=false");
+    }
+    const cap = opts.max_segment_cps;
+    return struct {
+        const Self = @This();
+
+        segment: [cap]Entry = undefined,
+        segment_len: usize = 0,
+        out_queue: [cap * 4 + 4]u8 = undefined,
+        out_start: usize = 0,
+        out_len: usize = 0,
+        utf8_pending: [4]u8 = undefined,
+        utf8_pending_len: usize = 0,
+        state: enum { open, flushing, flushed } = .open,
+        poisoned: bool = false,
+
+        /// Result of a `write` call.
+        pub const WriteResult = struct {
+            /// Input bytes consumed.
+            consumed: usize,
+            /// Output bytes written.
+            written: usize,
+        };
+
+        /// Create a normalizer in its initial state.
+        pub fn init() Self {
+            return .{};
+        }
+
+        /// Return the normalizer to its initial state.
+        pub fn reset(self: *Self) void {
+            self.* = .{};
+        }
+
+        /// True after `flush` has emitted all remaining output.
+        pub fn isFlushed(self: *const Self) bool {
+            return self.state == .flushed;
+        }
+
+        fn drainQueue(self: *Self, out: []u8) usize {
+            const n = @min(out.len, self.out_len);
+            @memcpy(out[0..n], self.out_queue[self.out_start..][0..n]);
+            self.out_start += n;
+            self.out_len -= n;
+            if (self.out_len == 0) self.out_start = 0;
+            return n;
+        }
+
+        fn finalizeSegment(self: *Self) void {
+            if (self.segment_len == 0) return;
+            var cps: [cap]u21 = undefined;
+            const n = processSegment(form, self.segment[0..self.segment_len], &cps);
+            self.segment_len = 0;
+            // Compact the queue before appending; the queue holds at
+            // most one segment of output by construction.
+            if (self.out_start > 0) {
+                std.mem.copyForwards(u8, &self.out_queue, self.out_queue[self.out_start..][0..self.out_len]);
+                self.out_start = 0;
+            }
+            for (cps[0..n]) |cp| {
+                var enc: [4]u8 = undefined;
+                const len = utf8.encode(cp, &enc);
+                @memcpy(self.out_queue[self.out_len..][0..len], enc[0..len]);
+                self.out_len += len;
+            }
+        }
+
+        fn feedCp(self: *Self, cp: u21) Error!void {
+            var decomp_buf: [ud.max_decomp_len]u21 = undefined;
+            for (ud.decompose(form, cp, &decomp_buf)) |sub| {
+                const sub_ccc = ud.ccc(sub);
+                if (sub_ccc == 0 and self.segment_len > 0) {
+                    if (comptime form.isComposed()) {
+                        if (canMergeStarter(self.segment[0..self.segment_len], sub)) {
+                            self.segment[0].cp = ud.compose(self.segment[0].cp, sub).?;
+                            continue;
+                        }
+                    }
+                    self.finalizeSegment();
+                }
+                if (self.segment_len == cap) {
+                    self.poisoned = true;
+                    return error.SegmentTooLong;
+                }
+                self.segment[self.segment_len] = .{ .cp = sub, .ccc = sub_ccc };
+                self.segment_len += 1;
+            }
+        }
+
+        fn feedByte(self: *Self, byte: u8) Error!void {
+            self.utf8_pending[self.utf8_pending_len] = byte;
+            self.utf8_pending_len += 1;
+            const pending = self.utf8_pending[0..self.utf8_pending_len];
+            switch (utf8.decode(pending)) {
+                .ok => |ok| {
+                    self.utf8_pending_len = 0;
+                    try self.feedCp(ok.cp);
+                },
+                .invalid => |subpart| {
+                    if (opts.invalid_utf8 == .strict) {
+                        self.poisoned = true;
+                        return error.InvalidUtf8;
+                    }
+                    // Consume the maximal subpart as one replacement;
+                    // retain any remaining bytes for re-decoding.
+                    const rest = pending[subpart..];
+                    var rest_buf: [4]u8 = undefined;
+                    @memcpy(rest_buf[0..rest.len], rest);
+                    const rest_len = rest.len;
+                    self.utf8_pending_len = 0;
+                    try self.feedCp(0xFFFD);
+                    for (rest_buf[0..rest_len]) |b| try self.feedByte(b);
+                },
+                .incomplete => {},
+            }
+        }
+
+        /// Consume input bytes and produce normalized output.
+        /// `out` must be non-empty when input remains.
+        pub fn write(self: *Self, input: []const u8, out: []u8) Error!WriteResult {
+            if (self.poisoned) return error.InvalidState;
+            if (self.state != .open) return error.InvalidState;
+            var written = self.drainQueue(out);
+            var consumed: usize = 0;
+            while (consumed < input.len) {
+                if (self.out_len > 0) break; // output buffer full
+                try self.feedByte(input[consumed]);
+                consumed += 1;
+                written += self.drainQueue(out[written..]);
+            }
+            return .{ .consumed = consumed, .written = written };
+        }
+
+        /// Emit all remaining output. Call repeatedly until it
+        /// returns 0 and `isFlushed` is true.
+        pub fn flush(self: *Self, out: []u8) Error!usize {
+            if (self.poisoned) return error.InvalidState;
+            if (self.state == .flushed) return 0;
+            if (self.state == .open) {
+                self.state = .flushing;
+                if (self.utf8_pending_len > 0) {
+                    if (opts.invalid_utf8 == .strict) {
+                        self.poisoned = true;
+                        return error.InvalidUtf8;
+                    }
+                    self.utf8_pending_len = 0;
+                    try self.feedCp(0xFFFD);
+                }
+                self.finalizeSegment();
+            }
+            const written = self.drainQueue(out);
+            if (self.out_len == 0) self.state = .flushed;
+            return written;
+        }
+    };
+}
+
+/// Convenience: normalize `input` through a streaming normalizer
+/// into `out`, returning the total bytes written. Fails when `out`
+/// is too small.
+pub fn normalizeInto(
+    comptime form: Form,
+    input: []const u8,
+    out: []u8,
+    policy: InvalidUtf8Policy,
+) (Error || error{NoSpaceLeft})!usize {
+    // The streaming normalizer takes its policy at compile time;
+    // dispatch on the runtime policy value.
+    return switch (policy) {
+        .strict => normalizeIntoImpl(form, input, out, .strict),
+        .replace => normalizeIntoImpl(form, input, out, .replace),
+    };
+}
+
+fn normalizeIntoImpl(
+    comptime form: Form,
+    input: []const u8,
+    out: []u8,
+    comptime policy: InvalidUtf8Policy,
+) (Error || error{NoSpaceLeft})!usize {
+    var norm = Normalizer(form, .{ .invalid_utf8 = policy }).init();
+    var written: usize = 0;
+    var consumed: usize = 0;
+    while (consumed < input.len) {
+        if (written >= out.len) return error.NoSpaceLeft;
+        const r = try norm.write(input[consumed..], out[written..]);
+        consumed += r.consumed;
+        written += r.written;
+        if (r.consumed == 0 and r.written == 0) return error.NoSpaceLeft;
+    }
+    while (!norm.isFlushed()) {
+        if (written >= out.len) return error.NoSpaceLeft;
+        written += try norm.flush(out[written..]);
+    }
+    return written;
+}

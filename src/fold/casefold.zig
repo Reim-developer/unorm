@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const utf8 = @import("utf8.zig");
+const utf8 = @import("../utf8.zig");
 const tables = @import("tables");
 const build_options = @import("build_options");
 

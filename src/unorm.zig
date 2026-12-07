@@ -20,9 +20,13 @@
 const std = @import("std");
 
 const utf8_mod = @import("utf8.zig");
-const normalize_mod = @import("normalize.zig");
-const casefold_mod = @import("casefold.zig");
-const segment_mod = @import("segment.zig");
+const normalize_mod = @import("normalize/normalize.zig");
+const streaming_mod = @import("normalize/streaming.zig");
+const quick_check_mod = @import("normalize/quick_check.zig");
+const casefold_mod = @import("fold/casefold.zig");
+const segment_shell = @import("segment/shell.zig");
+const word_mod = @import("segment/word.zig");
+const sentence_mod = @import("segment/sentence.zig");
 
 /// The pinned Unicode version of the generated data tables.
 pub const unicode_version = "16.0.0";
@@ -43,18 +47,18 @@ pub const normalizeAlloc = normalize_mod.normalizeAlloc;
 /// Normalize `input` to `form` into `out`, returning the number
 /// of bytes written. Fails with error.NoSpaceLeft when `out` is
 /// too small.
-pub const normalizeInto = normalize_mod.normalizeInto;
+pub const normalizeInto = streaming_mod.normalizeInto;
 
 /// Returns true when `input` is in normalization form `form`.
 /// Ill-formed UTF-8 input returns false.
-pub const isNormalized = normalize_mod.isNormalized;
+pub const isNormalized = quick_check_mod.isNormalized;
 
 /// Options for the streaming normalizer.
-pub const NormalizerOptions = normalize_mod.NormalizerOptions;
+pub const NormalizerOptions = streaming_mod.NormalizerOptions;
 
 /// Streaming normalizer for one normalization form. See
 /// `NormalizerOptions` for capacity and UTF-8 policy.
-pub const Normalizer = normalize_mod.Normalizer;
+pub const Normalizer = streaming_mod.Normalizer;
 
 /// Fold `input` with full case folding (CaseFolding.txt status
 /// C and F mappings), allocating the result.
@@ -74,17 +78,17 @@ pub const foldSimpleCp = casefold_mod.foldSimpleCp;
 pub const CaseFolder = casefold_mod.CaseFolder;
 
 /// A byte span of segmented input.
-pub const Span = segment_mod.Span;
+pub const Span = segment_shell.Span;
 
 /// Iterator over UAX #29 word segments.
-pub const WordIterator = segment_mod.WordIterator;
+pub const WordIterator = word_mod.WordIterator;
 
 /// Iterator over UAX #29 sentence segments.
-pub const SentenceIterator = segment_mod.SentenceIterator;
+pub const SentenceIterator = sentence_mod.SentenceIterator;
 
 /// True when the segment is word-like (letters, numbers, or
 /// Katakana), as opposed to whitespace or punctuation.
-pub const isWordSegment = segment_mod.isWordSegment;
+pub const isWordSegment = word_mod.isWordSegment;
 
 /// Returns true when `bytes` is well-formed UTF-8.
 pub const isValidUtf8 = utf8_mod.isValid;
@@ -93,6 +97,10 @@ test {
     std.testing.refAllDecls(@This());
     _ = utf8_mod;
     _ = normalize_mod;
+    _ = streaming_mod;
+    _ = quick_check_mod;
     _ = casefold_mod;
-    _ = segment_mod;
+    _ = segment_shell;
+    _ = word_mod;
+    _ = sentence_mod;
 }
