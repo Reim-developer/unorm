@@ -118,13 +118,11 @@
   folding/mapping. Measured results and method are in
   docs/performance.md (`zig build bench`).
 - Fixed: `normalizeInto` with a runtime ill-formed-input
-  policy did not compile (regression 004). Segmentation
+  policy did not compile. Segmentation
   spans adjacent to a newline could be masked by eager
-  lookahead decoding (regression 005).
+  lookahead decoding.
 - Examples: `line_wrap` (wrapping at line-break
   opportunities) and `case_mapping`.
-- Differential corpus extended to case mapping (20,000
-  cases, nine columns).
 
 ## 0.1.0 — 2026-12-07
 

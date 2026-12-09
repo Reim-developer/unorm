@@ -13,15 +13,14 @@ libraries is made.
   measurement round; the best of three rounds is reported
   as megabytes of input per second. Output checksums are
   accumulated so the measured work cannot be optimized
-  away. The figures below are the best of three harness
-  runs.
+  away. The figures below are the best of three runs.
 - Corpora: generated deterministically at startup,
   approximately 1 MiB each. `ascii` is English prose with
   digits and punctuation. `european` mixes precomposed and
   decomposed Latin accents, Greek, and Cyrillic. `cjk` is
   Japanese, Chinese, and Korean text. `combining` is base
   letters followed by zero to four combining marks,
-  generated from a fixed seed. Collation operations split
+  generated deterministically. Collation operations split
   each corpus into tokens of at most about 24 bytes at code
   point boundaries, split at spaces and newlines; key
   generation processes every token, and comparison compares
